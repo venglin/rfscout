@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+# recordings and results (large, and they can reveal where you live)
+*.cs8
+*.cu8
+*.cs16
+*.cf32
+*.c64
+*.cfile
+*.sigmf-data
+*.sigmf-meta
+*.idx
+*.png
+captures/
+runs/
