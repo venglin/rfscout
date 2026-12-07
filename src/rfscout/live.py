@@ -101,7 +101,7 @@ def verify(f: float, width: float = 25e3, seconds: float = 3.0, fs: float = 2e6,
     res['verdict'] = verdict
     g = round(f / 2.5e6) * 2.5e6
     if abs(f - g) < 2e3 and width <= 10e3:
-        res['note'] = (f'{g/1e6:.1f} MHz is on the 2.5 MHz grid: likely a harmonic of the HackRF's own clock. It is radiated '
+        res['note'] = (f"{g/1e6:.1f} MHz is on the 2.5 MHz grid: likely a harmonic of the HackRF's own clock. It is radiated "
                        'inside the receiver, so it does not move with tuning. Definitive test: replace the antenna with a '
                        '50-ohm terminator - an internal harmonic stays, an external signal disappears.')
     if gain_test:
