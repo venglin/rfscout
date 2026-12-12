@@ -45,6 +45,9 @@ is in [docs/json-output.md](docs/json-output.md).
 rfscout doctor --json      # ok=true means tools and a device were found; exit 3 otherwise
                            # a USRP B200/B210 shows under "uhd": pass --device uhd to live
                            # commands (or set RFSCOUT_DEVICE=uhd); its gain is --gain, not --lna/--vga
+rfscout calibrate --device uhd --json   # UHD with GPS PPS: reference error in ppm; then pass
+                                        # --ppm <value> (or --pps-cal) to live commands when exact
+                                        # frequencies matter (Doppler, channel raster checks)
 ```
 
 **What is on this band right now?** Each tile covers about 3.2 MHz at 8 Msps, about 10 s per tile:

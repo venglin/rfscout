@@ -125,6 +125,7 @@ The result has `out` and `channels[]`. Each channel has `f_khz` plus the classif
 | `stat` | every 30 s: `backlog_s` (worst input backlog; should stay near 0), `proc_s`, `samples_s`, `open` |
 | `restart` | the HackRF stream restarted after a USB hiccup |
 | `overflow` | UHD: samples were lost (host too slow); `samples` delivered so far |
+| `calibration` | UHD with `--ppm`/`--pps-cal`: the correction in use (`ppm`, `source`, PPS statistics). Also written by `sweep log` |
 | `done` | |
 
 Per channel the watcher writes:
@@ -155,6 +156,7 @@ Per channel the watcher writes:
 | `rfscout.passes/1` | `start`, `hours`, `min_el_deg`, `passes[]` (`satellite`, `norad`, `aos`/`tca`/`los` as ISO local time plus `_unix`, `max_el_deg`, `az_aos_deg`, `az_tca_deg`, `az_los_deg`, `range_tca_km`, `tle_age_days`, optional `doppler_aos_hz`/`doppler_los_hz`) |
 | `rfscout.doctor/1` | `version`, package versions, `tools`, `devices[]` (HackRF), `uhd` (`tools.uhd` library path, `devices[]` with `serial`, `product`, `name`, `type`), `ok` |
 | `rfscout.bands/1` | `f_hz`, `bands[]` |
-| `rfscout.capture/1` | `path`, `fc`, `fs`, `samples`, `start_unix`, `device` plus its gains (`lna`/`vga`/`amp` or `gain`/`antenna`), `format`, `meta`; UHD also `overflows`, `device_name` |
+| `rfscout.calibrate/1` | `ppm` (negative = receiver clock slow), `ppm_err`, `edges`, `span_s`, `jitter_ns`, `rejected`, `source` (`pps`), `device_name` |
+| `rfscout.capture/1` | `path`, `fc`, `fs`, `samples`, `start_unix`, `device` plus its gains (`lna`/`vga`/`amp` or `gain`/`antenna`), `format`, `meta`; UHD also `overflows`, `device_name`, `correction`. With a frequency correction the receiver settings (here and in `receiver` of survey/verify, `params.json` of sweep log, the sidecar) add `ppm`, `ppm_source` (`manual` or `pps`) and, if measured, `ppm_err` |
 | `rfscout.synth/1` | `kind`, `path`, `fs_hz`, `seconds` |
 | `rfscout.selftest/1` | `snr_db`, `passed`, `total`, `results[]` |

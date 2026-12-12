@@ -180,8 +180,30 @@ def cmd_capture(a):
     err(f"capturing {a.seconds} s at {mhz(a.freq)} MHz, {a.rate/1e6:g} Msps ({rad.hw}) -> {out}")
     cap = rad.capture(out, a.freq, a.rate, a.seconds)
     rad.write_meta(out, a.rate, a.freq, cap['start_unix'])
+    if rad.settings().get('ppm_source'):
+        s = rad.settings()
+        err(f"frequency correction {s['ppm']:+.3f} ppm ({s['ppm_source']})")
     r = {'schema': 'rfscout.capture/1', **cap, 'meta': iq.meta_path(out)}
     emit(a, r, lambda r: print(f"wrote {r['path']} ({r['samples']/r['fs']:.1f} s) + {r['meta']}"))
+    return 0
+
+
+def cmd_calibrate(a):
+    from . import uhd
+    from .radio import device_name
+    if device_name(a.device or 'uhd') != 'uhd':
+        err('calibrate needs a UHD device with a PPS input (the HackRF has none)')
+        return 2
+    err(f"measuring the reference against the PPS input for {a.seconds:g} s ...")
+    r = {'schema': 'rfscout.calibrate/1', **uhd.calibrate(a.uhd_args or '', a.seconds)}
+
+    def human(r):
+        print(f"{r['device_name']}: reference error {r['ppm']:+.4f} ppm (+-{r['ppm_err']:.4f}), "
+              f"{r['edges']} PPS edges over {r['span_s']:g} s, jitter {r['jitter_ns']:g} ns")
+        for f in (100e6, 433.92e6, 1090e6):
+            print(f"  at {f/1e6:g} MHz signals appear {-r['ppm'] * f / 1e6:+.0f} Hz off without correction")
+        print(f"  correct with: --ppm {r['ppm']:.3f}   (or measure each time: --pps-cal)")
+    emit(a, r, human)
     return 0
 
 
@@ -414,6 +436,11 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument('--amp', action='store_true', help='HackRF: enable the +14 dB RF amplifier (beware of overload)')
         sp.add_argument('--gain', type=float, help='UHD RX gain in dB (B210: 0-76, default 50)')
         sp.add_argument('--antenna', default='RX2', help='UHD RX antenna port (default RX2; B210 also TX/RX)')
+        sp.add_argument('--ppm', type=float, default=0.0,
+                        help='correct a known reference error in ppm (negative = receiver clock slow; see "calibrate")')
+        sp.add_argument('--pps-cal', type=float, nargs='?', const=10.0, default=0.0, metavar='SECONDS',
+                        help='UHD: first measure the reference error against the PPS input (GPS) for SECONDS '
+                             '(default 10), then correct it')
 
     def filein(sp):
         sp.add_argument('file', help='IQ recording (.cs8 .cu8 .cs16 .cf32/.c64, or .sigmf-data)')
@@ -439,6 +466,12 @@ def build_parser() -> argparse.ArgumentParser:
     gains(s)
     common(s)
     s.set_defaults(fn=cmd_capture)
+
+    s = sub.add_parser('calibrate', help='live, UHD: measure the reference error (ppm) against a PPS input (GPS)')
+    s.add_argument('--seconds', type=float, default=20, help='measurement time (default 20)')
+    device(s)
+    common(s)
+    s.set_defaults(fn=cmd_calibrate)
 
     s = sub.add_parser('scan', help='detect, flag and identify all signals in a recording')
     filein(s)

@@ -76,6 +76,22 @@ Differences from the HackRF:
   `--rate` changes the per-tuning sample rate.
 * Opening the device takes about 6 s (the FPGA image is loaded each time).
 
+**Frequency correction from GPS PPS.** A B2x0 with a 1 PPS signal on its PPS input (a GPS module,
+built in on some clones) can measure its own reference error and correct it:
+
+```bash
+rfscout calibrate --device uhd                 # measure for 20 s: e.g. -0.897 ppm +-0.0004
+rfscout capture --device uhd --pps-cal ...     # measure 10 s at start, then tune corrected
+rfscout capture --device uhd --ppm -0.897 ...  # or apply a known value (also works for the HackRF,
+                                               # except in sweep log)
+```
+
+The correction scales every tuning by 1/(1 + ppm*1e-6), so the LO lands on the requested
+frequency; it is recorded in the sidecar (`rfscout:ppm`, `rfscout:ppm_source`). Uncorrected, a
+-0.9 ppm reference puts signals about 90 Hz high at 100 MHz and 980 Hz high at 1090 MHz. Checked on
+FM broadcast carriers: corrected captures land within the measurement noise (tens of Hz) of the
+50 kHz channel raster.
+
 ## Quick start
 
 ```bash
@@ -109,6 +125,7 @@ Frequencies accept suffixes: `433.92M`, `100k`, `2.4G`, `8e6`.
 |---|---|---|
 | `doctor` | no (checks it) | Versions, tool paths, connected HackRFs and UHD devices. Exit 3 if none. |
 | `capture` | yes | Record IQ (HackRF cs8, UHD cs16) plus a SigMF-style `.sigmf-meta` sidecar. |
+| `calibrate` | UHD + PPS | Measure the receiver's reference error (ppm) against a 1 PPS input (GPS). |
 | `scan FILE` | no | Detect every signal, flag artifacts, identify each one. Optional PNG. |
 | `identify FILE` | no | Detailed analysis of one signal: features, protocol search, evidence. |
 | `survey` | yes | Capture a range in tiles that keep the DC spike out, then scan each tile. |

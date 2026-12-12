@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from . import iq
 
@@ -37,9 +37,14 @@ class Radio:
     gain: float | None = None    # UHD overall RX gain (default uhd.DEFAULT_GAIN)
     args: str = ''               # UHD device args, e.g. "serial=<serial>" or "type=b200"
     antenna: str = 'RX2'         # UHD RX antenna port
+    ppm: float = 0.0             # known reference error to correct (ppm; negative = clock slow)
+    pps_cal: float = 0.0         # UHD: measure the error from the PPS input for this many seconds first
+    cal: dict = field(default_factory=dict, repr=False, compare=False)   # correction actually in use
 
     def __post_init__(self):
         self.device = device_name(self.device)
+        if self.pps_cal and not self.is_uhd:
+            raise ValueError('--pps-cal needs a UHD device with a PPS input (--device uhd)')
 
     @classmethod
     def from_args(cls, a) -> 'Radio':
@@ -47,7 +52,7 @@ class Radio:
         g = lambda k, d: getattr(a, k, d) if getattr(a, k, None) is not None else d
         return cls(device=device_name(getattr(a, 'device', None)), lna=g('lna', 32), vga=g('vga', 30),
                    amp=bool(g('amp', False)), gain=getattr(a, 'gain', None), args=g('uhd_args', ''),
-                   antenna=g('antenna', 'RX2'))
+                   antenna=g('antenna', 'RX2'), ppm=float(g('ppm', 0.0)), pps_cal=float(g('pps_cal', 0.0)))
 
     # -- properties
     @property
@@ -80,13 +85,31 @@ class Radio:
         return sorted({UHD_REF_HZ, float(mcr)})
 
     def settings(self) -> dict:
-        """Gain settings for JSON results and metadata."""
+        """Gain and frequency-correction settings for JSON results and metadata."""
         if self.is_uhd:
             d = {'device': 'uhd', 'gain': self.uhd_gain, 'antenna': self.antenna}
             if self.args:
                 d['uhd_args'] = self.args
-            return d
-        return {'device': 'hackrf', 'lna': self.lna, 'vga': self.vga, 'amp': self.amp}
+        else:
+            d = {'device': 'hackrf', 'lna': self.lna, 'vga': self.vga, 'amp': self.amp}
+        src = self.cal.get('source') or ('manual' if self.ppm else 'pps pending' if self.pps_cal else None)
+        if src and src != 'none':
+            d['ppm'] = self.cal.get('ppm', self.ppm)
+            d['ppm_source'] = src
+            if 'ppm_err' in self.cal:
+                d['ppm_err'] = self.cal['ppm_err']
+        return d
+
+    def _correction(self) -> tuple:
+        """(ppm, pps_cal seconds, dict to fill): a PPS measurement is made once and then reused."""
+        if self.pps_cal and self.cal.get('source') == 'pps':
+            return self.cal['ppm'], 0.0, None
+        return self.ppm, self.pps_cal, self.cal
+
+    def _hackrf_fc(self, fc: float) -> float:
+        if self.ppm:
+            self.cal.update(ppm=self.ppm, source='manual')
+        return fc / (1 + self.ppm * 1e-6)
 
     def less_gain(self, step: float) -> 'Radio':
         """Same receiver with ``step`` dB less gain (intermodulation test)."""
@@ -115,9 +138,12 @@ class Radio:
     def capture(self, path: str, fc: float, fs: float, seconds: float) -> dict:
         b = self.backend()
         if self.is_uhd:
-            cap = b.capture(path, fc, fs, seconds, self.uhd_gain, self.args, self.antenna)
+            ppm, pps, cal = self._correction()
+            cap = b.capture(path, fc, fs, seconds, self.uhd_gain, self.args, self.antenna, ppm=ppm, pps_cal=pps, cal=cal)
         else:
-            cap = b.capture(path, fc, fs, seconds, self.lna, self.vga, self.amp)
+            cap = b.capture(path, self._hackrf_fc(fc), fs, seconds, self.lna, self.vga, self.amp)
+            cap['fc'] = fc
+            cap.pop('correction', None)
         cap.update(self.settings())
         cap['format'] = self.fmt
         return cap
@@ -129,12 +155,17 @@ class Radio:
     def stream(self, fc: float, fs: float, chunk: int, seconds: float | None = None, log=None):
         b = self.backend()
         if self.is_uhd:
-            return b.Stream(fc, fs, chunk, seconds, self.uhd_gain, self.args, self.antenna, log=log)
-        return b.Stream(fc, fs, chunk, seconds, self.lna, self.vga, self.amp, log=log)
+            ppm, pps, cal = self._correction()
+            return b.Stream(fc, fs, chunk, seconds, self.uhd_gain, self.args, self.antenna, log=log, ppm=ppm,
+                            pps_cal=pps, cal=cal)
+        return b.Stream(self._hackrf_fc(fc), fs, chunk, seconds, self.lna, self.vga, self.amp, log=log)
 
     def sweep_lines(self, f_lo_mhz: float, f_hi_mhz: float, bin_hz: float, fs: float | None = None):
         b = self.backend()
         if self.is_uhd:
+            ppm, pps, cal = self._correction()
             return b.sweep_lines(f_lo_mhz, f_hi_mhz, bin_hz, self.uhd_gain, self.args, self.antenna,
-                                 fs=fs or b.SWEEP_RATE)
+                                 fs=fs or b.SWEEP_RATE, ppm=ppm, pps_cal=pps, cal=cal)
+        if self.ppm:
+            raise ValueError('hackrf_sweep cannot apply a ppm correction; use --device uhd or drop --ppm')
         return b.sweep_lines(int(f_lo_mhz), int(math.ceil(f_hi_mhz)), bin_hz, self.lna, self.vga, self.amp)

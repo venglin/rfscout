@@ -83,6 +83,10 @@ def log(out: str, f_lo_mhz: int, f_hi_mhz: int, seconds: float, interval_s: floa
         fh['rows'] = open(os.path.join(out, 'rows.csv'), 'a')
         st.update(mx=np.full(len(F), -200.0), s=np.zeros(len(F)), c=np.zeros(len(F)))
         L(ev='bins', n=len(F), f0=float(F[0]), f1=float(F[-1]))
+        if rad.cal.get('source') not in (None, 'none'):          # correction known once the radio is open
+            L(ev='calibration', **rad.cal)
+            prm.update(rad.settings())
+            json.dump(prm, open(os.path.join(out, 'params.json'), 'w'))
 
     def flush(now):
         nsw = max(st['nsw'], 1)

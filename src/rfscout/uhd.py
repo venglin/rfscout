@@ -14,6 +14,10 @@ Same interface as ``hackrf``: ``info``, ``capture``, ``Stream``, ``sweep_lines``
   contributes one segment on the upper side of the LO (DC offset residue and the image of the
   other side stay outside). Rows have the hackrf_sweep shape (low edge, bin width, dB values),
   so the sweep logger works unchanged.
+* Frequency correction: ``ppm`` (known reference error) or ``pps_cal`` (measure it first from
+  a 1 PPS signal on the PPS input, e.g. a GPS module, for that many seconds). The radio is then
+  tuned to f / (1 + ppm*1e-6), so the actual LO lands on f. All synthesised frequencies of a
+  B2x0 come from one reference, so one number corrects them all. ``calibrate`` only measures.
 """
 from __future__ import annotations
 
@@ -136,6 +140,8 @@ def _declare(L) -> None:
         'uhd_rx_streamer_last_error': [vp, cp, sz],
         'uhd_rx_metadata_make': [P(vp)], 'uhd_rx_metadata_free': [P(vp)],
         'uhd_rx_metadata_error_code': [vp, P(i)],
+        'uhd_usrp_set_time_source': [vp, cp, sz],
+        'uhd_usrp_get_time_last_pps': [vp, sz, P(ctypes.c_int64), P(d)],
     }
     for name, args in sig.items():
         fn = getattr(L, name)
@@ -191,6 +197,44 @@ def info(args: str = '') -> dict:
     return out
 
 
+def ppm_from_pps(edges: list[float]) -> dict:
+    """Reference error from PPS edge times read off the device clock (seconds, in order).
+
+    Consecutive distinct readings are normally 1 s apart in true time; an interval near 2 s means a
+    missed poll. The longest run of consistent intervals is fitted (device time vs edge number):
+    the slope is 1 + error. Negative ppm = the device clock runs slow, its LO sits below the
+    requested frequency and signals appear higher by f*|ppm|.
+    """
+    t = np.asarray(edges, float)
+    if len(t) < 2:
+        raise DeviceError('no PPS edges seen (nothing on the PPS input, or the GPS has no fix yet)')
+    d = np.diff(t)
+    k = np.round(d)
+    ok = (k >= 1) & (np.abs(d - k) < 1e-3)
+    runs, cur = [], [0]
+    for j in range(len(d)):
+        if ok[j]:
+            cur.append(j + 1)
+        else:
+            runs.append(cur)
+            cur = [j + 1]
+    runs.append(cur)
+    best = max(runs, key=len)
+    if len(best) < 4:
+        raise DeviceError(f'PPS edges are not 1 s apart ({len(t)} edges, intervals {np.round(d, 4).tolist()[:6]})')
+    n = np.concatenate([[0.0], np.cumsum(k[best[0]:best[-1]])])
+    tt = t[best]
+    A = np.c_[n, np.ones_like(n)]
+    coef, *_ = np.linalg.lstsq(A, tt, rcond=None)
+    resid = tt - A @ coef
+    rms = float(np.sqrt(np.mean(resid ** 2)))
+    # error of the slope; at least 10 ns of timing noise (clock-tick quantisation can give rms 0)
+    err = max(rms, 10e-9) / np.sqrt(max(float(np.sum((n - n.mean()) ** 2)), 1e-12))
+    return {'ppm': round(float((coef[0] - 1) * 1e6), 4), 'ppm_err': round(float(err * 1e6), 4),
+            'edges': len(best), 'span_s': round(float(n[-1]), 1), 'jitter_ns': round(rms * 1e9, 1),
+            'rejected': int(len(t) - len(best))}
+
+
 class Usrp:
     """One opened USRP, RX channel 0. Use as a context manager."""
 
@@ -204,6 +248,7 @@ class Usrp:
         _check(self.L.uhd_rx_metadata_make(ctypes.byref(self.md)), 'rx_metadata_make')
         self.streaming = False
         self.stream_ready = False
+        self.ppm = 0.0                       # reference error corrected at tuning
         if antenna:
             self._u(self.L.uhd_usrp_set_rx_antenna(self.h, antenna.encode(), 0), f'set antenna {antenna}')
 
@@ -234,8 +279,33 @@ class Usrp:
         self.L.uhd_usrp_get_rx_gain(self.h, 0, b'', ctypes.byref(got))
         return got.value
 
+    def measure_pps(self, seconds: float = 10.0, poll: float = 0.05) -> dict:
+        """Measure the reference error against the 1 PPS input for ``seconds`` (time source is set
+        to external meanwhile and restored to internal afterwards)."""
+        L = self.L
+        self._u(L.uhd_usrp_set_time_source(self.h, b'external', 0), 'select the external PPS input')
+        try:
+            fs, fr = ctypes.c_int64(), ctypes.c_double()
+            edges, last = [], None
+            t_end = time.time() + 1.2 + seconds          # first edge latches the switch-over
+            while time.time() < t_end:
+                L.uhd_usrp_get_time_last_pps(self.h, 0, ctypes.byref(fs), ctypes.byref(fr))
+                v = fs.value + fr.value
+                if v != last:
+                    if last is not None:
+                        edges.append(v)
+                    last = v
+                time.sleep(poll)
+        finally:
+            L.uhd_usrp_set_time_source(self.h, b'internal', 0)
+        r = ppm_from_pps(edges[1:])                       # drop the edge that ends the switch-over
+        r['source'] = 'pps'
+        return r
+
     def tune(self, f: float) -> float:
-        """Tune RX to ``f`` (RF LO plus DSP correction, so the centre is exact). Returns the actual RF LO."""
+        """Tune RX to ``f`` (RF LO plus DSP correction, so the centre is exact; the reference error
+        ``self.ppm`` is compensated). Returns the actual RF LO in device units."""
+        f = float(f) / (1 + self.ppm * 1e-6)
         req = _TuneRequest(float(f), _POLICY_AUTO, 0.0, _POLICY_AUTO, 0.0, b'')
         res = _TuneResult()
         self._u(self.L.uhd_usrp_set_rx_freq(self.h, ctypes.byref(req), 0, ctypes.byref(res)), f'tune {f/1e6:.4f} MHz')
@@ -317,11 +387,21 @@ def master_clock(fs: float, max_mcr: float = 61.44e6) -> float:
 
 
 def open_rx(fc: float, fs: float, gain: float, args: str = '', antenna: str = DEFAULT_ANTENNA,
-            bw: float | None = None) -> Usrp:
+            bw: float | None = None, ppm: float = 0.0, pps_cal: float = 0.0, cal: dict | None = None) -> Usrp:
+    """Open, configure and tune. ``cal`` (a dict) receives the correction actually used."""
     if 'master_clock_rate' not in args:
         args = ','.join(x for x in (args, f'master_clock_rate={master_clock(fs):.0f}') if x)
     u = Usrp(args, antenna)
     try:
+        if pps_cal:
+            r = u.measure_pps(pps_cal)
+        else:
+            r = {'ppm': float(ppm), 'source': 'manual'} if ppm else {'ppm': 0.0, 'source': 'none'}
+        u.ppm = r['ppm']
+        u.cal = r
+        if cal is not None:
+            cal.clear()
+            cal.update(r)
         u.actual_fs = u.set_rate(fs)
         if abs(u.actual_fs - fs) > 1:
             raise DeviceError(f"sample rate {fs/1e6:g} Msps not available (device gives {u.actual_fs/1e6:g} Msps)")
@@ -336,10 +416,11 @@ def open_rx(fc: float, fs: float, gain: float, args: str = '', antenna: str = DE
 
 
 def capture(path: str, fc: float, fs: float, seconds: float, gain: float = DEFAULT_GAIN, args: str = '',
-            antenna: str = DEFAULT_ANTENNA, bw: float | None = None, settle_s: float = 0.1) -> dict:
+            antenna: str = DEFAULT_ANTENNA, bw: float | None = None, settle_s: float = 0.1, ppm: float = 0.0,
+            pps_cal: float = 0.0, cal: dict | None = None) -> dict:
     """Record ``seconds`` of cs16 IQ to ``path``. Overflows (lost samples) are counted, not fatal."""
     n = int(seconds * fs)
-    with open_rx(fc, fs, gain, args, antenna, bw) as u:
+    with open_rx(fc, fs, gain, args, antenna, bw, ppm, pps_cal, cal) as u:
         spp = max(u.setup_stream(), 1)
         buf = np.empty(2 * spp * 64, np.int16)
         drop = int(settle_s * fs)
@@ -368,8 +449,9 @@ def capture(path: str, fc: float, fs: float, seconds: float, gain: float = DEFAU
         u.stop()
         name = u.name()
         g = u.actual_gain
+        corr = u.cal
     return {'path': path, 'fc': fc, 'fs': fs, 'samples': got, 'start_unix': t0, 'gain': g, 'overflows': ovf,
-            'device_name': name}
+            'device_name': name, 'correction': corr}
 
 
 class Stream:
@@ -380,8 +462,10 @@ class Stream:
     """
 
     def __init__(self, fc: float, fs: float, chunk: int, seconds: float | None = None, gain: float = DEFAULT_GAIN,
-                 args: str = '', antenna: str = DEFAULT_ANTENNA, bw: float | None = None, log=None):
+                 args: str = '', antenna: str = DEFAULT_ANTENNA, bw: float | None = None, log=None,
+                 ppm: float = 0.0, pps_cal: float = 0.0, cal: dict | None = None):
         self.fc, self.fs, self.chunk, self.seconds = fc, fs, chunk, seconds
+        self.ppm, self.pps_cal, self.cal = ppm, pps_cal, cal if cal is not None else {}
         self.gain, self.args, self.antenna, self.bw = gain, args, antenna, bw
         self.log = log or (lambda **k: None)
         self.gaps: list[float] = []
@@ -421,7 +505,9 @@ class Stream:
 
     def __iter__(self):
         need = None if self.seconds is None else int(self.seconds * self.fs)
-        u = open_rx(self.fc, self.fs, self.gain, self.args, self.antenna, self.bw)
+        u = open_rx(self.fc, self.fs, self.gain, self.args, self.antenna, self.bw, self.ppm, self.pps_cal, self.cal)
+        if u.cal.get('source') != 'none':
+            self.log(ev='calibration', **u.cal)
         q: queue.Queue = queue.Queue()
         pend = [0]
         self._thread = threading.Thread(target=self._rx, args=(u, q, pend), daemon=True)
@@ -481,7 +567,8 @@ def sweep_plan(f_lo: float, f_hi: float, bin_hz: float, fs: float = SWEEP_RATE, 
 
 
 def sweep_lines(f_lo_mhz: float, f_hi_mhz: float, bin_hz: float = 100e3, gain: float = DEFAULT_GAIN, args: str = '',
-                antenna: str = DEFAULT_ANTENNA, fs: float = SWEEP_RATE, one_shot: bool = False, navg: int = 4):
+                antenna: str = DEFAULT_ANTENNA, fs: float = SWEEP_RATE, one_shot: bool = False, navg: int = 4,
+                ppm: float = 0.0, pps_cal: float = 0.0, cal: dict | None = None):
     """Yield (hz_low, bin_width, values_dB) rows like hackrf_sweep, one per tuning, sweep after sweep.
 
     Each row is the average of ``navg`` consecutive FFTs (default 4, i.e. 0.64 ms at 40 Msps and
@@ -495,7 +582,7 @@ def sweep_lines(f_lo_mhz: float, f_hi_mhz: float, bin_hz: float = 100e3, gain: f
     norm = 10 * np.log10(float(np.sum(win) ** 2) * 32768.0 ** 2)
     settle = max(nfft, int(fs * 200e-6))           # discard after each retune
     single = len(plan['los']) == 1
-    u = open_rx(plan['los'][0], fs, gain, args, antenna, bw=fs * 0.9)
+    u = open_rx(plan['los'][0], fs, gain, args, antenna, fs * 0.9, ppm, pps_cal, cal)
     try:
         u.setup_stream()
         while True:
@@ -512,3 +599,13 @@ def sweep_lines(f_lo_mhz: float, f_hi_mhz: float, bin_hz: float = 100e3, gain: f
                 return
     finally:
         u.close()
+
+
+def calibrate(args: str = '', seconds: float = 20.0) -> dict:
+    """Open the device and measure its reference error against the PPS input (nothing is tuned)."""
+    if 'master_clock_rate' not in args:
+        args = ','.join(x for x in (args, 'master_clock_rate=32000000') if x)
+    with Usrp(args, '') as u:
+        r = u.measure_pps(seconds)
+        r['device_name'] = u.name()
+    return r

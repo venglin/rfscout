@@ -125,5 +125,65 @@ class TestCli(unittest.TestCase):
         self.assertIn('cs16', ebuf.getvalue())
 
 
+class TestPpmCorrection(unittest.TestCase):
+    def test_ppm_from_pps(self):
+        rng = np.random.default_rng(3)
+        k = np.arange(30.0)
+        t = 1000.0 + k * (1 - 0.9e-6) + rng.normal(0, 10e-9, len(k))
+        t = np.delete(t, 12)                                   # a missed poll: one 2 s interval
+        r = uhd.ppm_from_pps(list(t))
+        self.assertAlmostEqual(r['ppm'], -0.9, delta=0.01)
+        self.assertEqual(r['edges'], 29)
+        self.assertLess(r['jitter_ns'], 30)
+        self.assertGreater(r['ppm_err'], 0)
+        bad = [0.0, 0.3, 0.9, 1.2]
+        with self.assertRaises(uhd.DeviceError):
+            uhd.ppm_from_pps(bad)
+        with self.assertRaises(uhd.DeviceError):
+            uhd.ppm_from_pps([])
+
+    def test_tune_compensates_reference(self):
+        u = object.__new__(uhd.Usrp)
+        seen = {}
+
+        def set_freq(h, req, chan, res):
+            seen['f'] = req._obj.target_freq
+            return 0
+        u.L = mock.Mock(uhd_usrp_set_rx_freq=set_freq)
+        u.h = None
+        u.ppm = -0.9
+        u.tune(400e6)
+        self.assertAlmostEqual(seen['f'], 400e6 / (1 - 0.9e-6), places=3)   # ~360 Hz higher request
+        self.assertAlmostEqual(seen['f'] - 400e6, 360.0, delta=0.5)
+
+    def test_radio_correction_settings(self):
+        self.assertNotIn('ppm', radio.Radio('uhd').settings())
+        r = radio.Radio('uhd', ppm=-0.9)
+        self.assertEqual(r._correction(), (-0.9, 0.0, r.cal))
+        r = radio.Radio('uhd', pps_cal=10)
+        self.assertEqual(r.settings()['ppm_source'], 'pps pending')
+        r.cal.update(ppm=-0.897, ppm_err=0.001, source='pps')
+        self.assertEqual(r._correction(), (-0.897, 0.0, None))              # measured once, then reused
+        self.assertEqual(r.settings()['ppm'], -0.897)
+        self.assertIs(r.less_gain(8).cal, r.cal)
+        with self.assertRaises(ValueError):
+            radio.Radio('hackrf', pps_cal=10)
+
+    def test_hackrf_manual_ppm(self):
+        got = {}
+
+        def fake_capture(path, fc, fs, seconds, lna, vga, amp):
+            got['fc'] = fc
+            return {'path': path, 'fc': fc, 'fs': fs, 'samples': 1, 'start_unix': 0.0}
+        from rfscout import hackrf
+        with mock.patch.object(hackrf, 'capture', fake_capture):
+            cap = radio.Radio('hackrf', ppm=2.0).capture('x.cs8', 100e6, 2e6, 1)
+        self.assertAlmostEqual(got['fc'], 100e6 / (1 + 2e-6), places=3)
+        self.assertEqual(cap['fc'], 100e6)
+        self.assertEqual((cap['ppm'], cap['ppm_source']), (2.0, 'manual'))
+        with self.assertRaises(ValueError):
+            radio.Radio('hackrf', ppm=1.0).sweep_lines(400, 410, 25e3)
+
+
 if __name__ == '__main__':
     unittest.main()
