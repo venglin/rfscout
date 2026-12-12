@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **USRP B200/B210 support (UHD)**, including clones. `--device uhd` (or `RFSCOUT_DEVICE=uhd`) on
+  `capture`, `survey`, `verify`, `watch` and `sweep log`. The UHD C library is loaded with
+  ctypes, so no Python UHD bindings are needed. One `--gain` setting, plus `--antenna` and
+  `--uhd-args`. Recordings are cs16. The master clock is chosen for even decimation.
+  `sweep log` retunes the radio itself (30.72 Msps per tuning, 4 FFTs averaged per row).
+- Recording sidecars now name the receiver (`core:hw`, `rfscout:device`, gains) and its clock
+  grid; `scan`/`identify` flag clock harmonics on that grid.
+- `doctor` lists UHD devices as well as HackRFs.
+- `sweep analyze` adds the `sweep_grid` flag only for hackrf_sweep runs.
+- cs16 clipping is detected from 32000 up (12-bit ADCs scaled by UHD top out at 32752).
+
 ## 0.1.0 (unreleased)
 
 First public version.

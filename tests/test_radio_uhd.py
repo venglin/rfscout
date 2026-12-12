@@ -1,0 +1,129 @@
+"""Receiver layer and UHD backend logic that needs no hardware (and no UHD library)."""
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
+
+import numpy as np
+
+from rfscout import artifacts, cli, iq, radio, sweep, uhd
+
+
+class TestRadio(unittest.TestCase):
+    def test_device_names(self):
+        self.assertEqual(radio.device_name('B210'), 'uhd')
+        self.assertEqual(radio.device_name('usrp'), 'uhd')
+        self.assertEqual(radio.device_name('hackrf'), 'hackrf')
+        with mock.patch.dict(os.environ, {'RFSCOUT_DEVICE': 'uhd'}):
+            self.assertEqual(radio.device_name(None), 'uhd')
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(radio.device_name(None), 'hackrf')
+        with self.assertRaises(ValueError):
+            radio.device_name('rtlsdr')
+
+    def test_settings_and_formats(self):
+        h = radio.Radio('hackrf', lna=24, vga=20)
+        self.assertEqual((h.fmt, h.ext, h.clock_grid()), ('cs8', '.cs8', [2.5e6]))
+        self.assertEqual(h.settings(), {'device': 'hackrf', 'lna': 24, 'vga': 20, 'amp': False})
+        self.assertEqual(h.less_gain(8).lna, 16)
+        u = radio.Radio('b210', gain=30, args='serial=X')
+        self.assertEqual((u.fmt, u.ext), ('cs16', '.cs16'))
+        self.assertEqual(u.settings(), {'device': 'uhd', 'gain': 30.0, 'antenna': 'RX2', 'uhd_args': 'serial=X'})
+        self.assertEqual(u.less_gain(8).gain, 22.0)
+        self.assertEqual(radio.Radio('uhd').uhd_gain, uhd.DEFAULT_GAIN)
+        self.assertEqual(u.clock_grid(8e6), [32e6, 40e6])          # master clock 32 MHz at 8 Msps
+
+    def test_meta_roundtrip_cs16(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'x.cs16')
+            raw = np.zeros(2000, np.int16)
+            raw[:20] = 32752                                          # 12-bit full scale after UHD scaling
+            raw.tofile(p)
+            radio.Radio('uhd').write_meta(p, 8e6, 433.92e6)
+            with iq.open_iq(p) as x:
+                self.assertEqual(x.fmt, 'cs16')
+                self.assertEqual(x.clock_grid, (32e6, 40e6))
+                self.assertAlmostEqual(x.clip_fraction(), 0.01)
+            m = json.load(open(iq.meta_path(p)))['global']
+            self.assertEqual(m['core:hw'], 'USRP (UHD)')
+            self.assertEqual(m['rfscout:device'], 'uhd')
+
+    def test_clock_harmonic_any_grid(self):
+        self.assertEqual(artifacts.nearest_harmonic(160.0004e6, [32e6, 40e6]), 160e6)
+        self.assertEqual(artifacts.nearest_harmonic(96.0e6 + 300, (32e6, 40e6)), 96e6)
+        self.assertEqual(artifacts.point_flags(147.5e6, 100, [32e6, 40e6]), [])
+        self.assertEqual(artifacts.point_flags(147.5e6, 100), ['clock_harmonic:147.5MHz'])
+
+
+class TestUhdPlan(unittest.TestCase):
+    def test_master_clock(self):
+        self.assertEqual(uhd.master_clock(8e6), 32e6)
+        self.assertEqual(uhd.master_clock(2e6), 32e6)
+        self.assertEqual(uhd.master_clock(10e6), 40e6)
+        self.assertEqual(uhd.master_clock(30.72e6), 61.44e6)
+        self.assertEqual(uhd.master_clock(61.44e6), 61.44e6)
+
+    def test_sweep_plan_covers_band_without_dc(self):
+        for fs in (30.72e6, 40e6, 20e6):
+            p = uhd.sweep_plan(144e6, 182e6, 6.25e3, fs)
+            centres = []
+            for k, lo in enumerate(p['los']):
+                m = p['m_last'] if k == len(p['los']) - 1 else p['m']
+                c = lo + (p['j0'] + np.arange(m)) * p['df']
+                self.assertGreaterEqual(c[0] - lo, 0.5e6)                 # DC residue stays outside
+                self.assertLessEqual(c[-1] - lo, 0.4 * fs)               # filter roll-off stays outside
+                centres.append(c)
+            c = np.concatenate(centres)
+            self.assertTrue(np.allclose(np.diff(c), p['df']))            # segments abut exactly
+            self.assertAlmostEqual(c[0], 144e6 + p['df'] / 2)
+            self.assertGreaterEqual(c[-1], 182e6 - p['df'])
+            self.assertLess(c[-1], 182e6 + p['df'])
+
+    def test_info_without_library(self):
+        with mock.patch.object(uhd, '_lib', None), mock.patch.object(uhd, '_candidates', return_value=[]):
+            r = uhd.info()
+        self.assertIsNone(r['tools']['uhd'])
+        self.assertEqual(r['devices'], [])
+
+
+class TestSweepLogBackend(unittest.TestCase):
+    def test_log_with_uhd_shaped_rows(self):
+        df = 6250.0
+
+        def fake_lines(self, lo_mhz, hi_mhz, bin_hz, fs=None):
+            rng = np.random.default_rng(0)
+            while True:
+                for k in range(3):
+                    lo = 100e6 + k * 64 * df + 0.123             # float edges, as from sweep_plan
+                    v = rng.normal(-80, 1, 64)
+                    if k == 1:
+                        v[10] = -50                               # a carrier in the middle segment
+                    yield lo, df, v
+
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(radio.Radio, 'sweep_lines', fake_lines), \
+                mock.patch.object(radio.Radio, 'keep_awake', lambda self, on=True: None):
+            r = sweep.log(d, 100.0, 101.2, seconds=1.2, interval_s=0.2, bin_hz=df, radio=radio.Radio('uhd'))
+            self.assertGreater(r['rows'], 2)
+            self.assertEqual(json.load(open(os.path.join(d, 'params.json')))['device'], 'uhd')
+            self.assertEqual(len(np.load(os.path.join(d, 'f.npy'))), 3 * 64)
+            a = sweep.analyze(d)
+            top = max(a['emitters'], key=lambda e: e['duty_mean'])
+            self.assertAlmostEqual(top['f_hz'], 100e6 + (64 + 10.5) * df, delta=df)
+            self.assertEqual(top['flags'], [])
+
+
+class TestCli(unittest.TestCase):
+    def test_capture_rejects_wrong_extension_for_device(self):
+        buf, ebuf = io.StringIO(), io.StringIO()
+        with redirect_stdout(buf), redirect_stderr(ebuf):
+            code = cli.main(['capture', '--device', 'uhd', '--freq', '433.92M', '--out', 'x.cs8'])
+        self.assertEqual(code, 2)
+        self.assertIn('cs16', ebuf.getvalue())
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -47,7 +47,7 @@ def scan(iq: IQFile, nfft: int | None = None, skip_s: float = 0.25, max_seconds:
     dets, floor = dsp.detect(P, f, frame_s, usable, t0=skip_s)
     dets = [d for d in dets if d.snr_db >= min_snr]
     clip = iq.clip_fraction()
-    warnings = artifacts.flag_capture(dets, iq.fc, iq.fs, rbw, clip)
+    warnings = artifacts.flag_capture(dets, iq.fc, iq.fs, rbw, clip, iq.clock_grid)
     if f_range:                       # flag on the whole band (images, combs), report the range only
         dets = [d for d in dets if f_range[0] <= d.f_hz < f_range[1]]
     if iq.fs >= 1e6 and 0.0 < (iq.duration - skip_s) < 1.0:
@@ -111,9 +111,9 @@ def identify_file(iq: IQFile, f_abs: float | None = None, width: float | None = 
         z, ofs, fabs = dsp.extract(iq, [(0, f_abs, ofs)], max_seconds=max_seconds, skip_s=skip_s)[0]
         r = identify_channel(z, ofs, max_seconds)
     off = r['features'].get('center_offset_hz', 0.0)
-    flags = artifacts.point_flags(fabs + off, r['features'].get('bw99_hz') or 0.0)
+    flags = artifacts.point_flags(fabs + off, r['features'].get('bw99_hz') or 0.0, iq.clock_grid)
     if flags and r['classification']['label'] in ('cw', 'unknown', 'noise_like'):
-        r['classification']['summary'] += ' - on the 2.5 MHz grid: probably the HackRF clock harmonic'
+        r['classification']['summary'] += f" - on the {'/'.join(f'{g/1e6:g}' for g in iq.clock_grid)} MHz clock grid: probably a harmonic of the receiver clock"
     return {'schema': 'rfscout.identify/1', 'file': iq.path, 'f_center_hz': round(fabs + off, 1),
             'channel_fs_hz': round(ofs, 1), 'bands': bands.names(fabs + off), 'flags': flags, **r,
             'elapsed_s': round(time.time() - t0, 2)}

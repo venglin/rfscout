@@ -13,7 +13,7 @@ is in [docs/json-output.md](docs/json-output.md).
 2. **Never publish the user's location.** Recordings, frequency lists of local transmitters and
    pass predictions can all reveal where the user lives. Keep them local unless the user
    explicitly says otherwise.
-3. **One program can use the HackRF at a time.** Before a live command, make sure no other job
+3. **One program can use a receiver at a time.** Before a live command, make sure no other job
    (a running `watch` or `sweep log`) holds the device. Do not run live commands in parallel.
 4. Laws differ by country. Some forbid even disclosing that certain transmissions exist (for
    example military, police or air traffic). Report findings to the user, not to third parties.
@@ -29,7 +29,7 @@ is in [docs/json-output.md](docs/json-output.md).
   | 0 | ok |
   | 1 | error (bad file, nothing matched) |
   | 2 | bad usage |
-  | 3 | HackRF tools or device not available |
+  | 3 | receiver (HackRF tools / UHD library or device) not available |
   | 130 | interrupted |
 
 * Every JSON result has a `schema` field (`rfscout.scan/1`, ...). Check it before parsing.
@@ -43,6 +43,8 @@ is in [docs/json-output.md](docs/json-output.md).
 **Preflight.** Run this once per session:
 ```bash
 rfscout doctor --json      # ok=true means tools and a device were found; exit 3 otherwise
+                           # a USRP B200/B210 shows under "uhd": pass --device uhd to live
+                           # commands (or set RFSCOUT_DEVICE=uhd); its gain is --gain, not --lna/--vga
 ```
 
 **What is on this band right now?** Each tile covers about 3.2 MHz at 8 Msps, about 10 s per tile:
@@ -100,7 +102,7 @@ Each closed channel is identified automatically; look for `ev: "identify"` in `l
   |---|---|---|
   | `dc_spike` | at the tuned centre | ignore; retune if something might hide there |
   | `band_edge` | outer 8 % of the capture | recapture with the signal nearer the centre |
-  | `clock_harmonic:<f>` | on the 2.5 MHz grid, narrow, steady | almost always the HackRF itself |
+  | `clock_harmonic:<f>` | on the receiver's clock grid (HackRF: 2.5 MHz; USRP: 40 MHz and master clock), narrow, steady | almost always the receiver itself |
   | `iq_image_of:<f>` | mirror of a much stronger signal | ignore unless `verify` says otherwise |
   | `comb:<spacing>` | one of ≥ 5 equally spaced lines | local interference (power supplies, USB, displays) |
   | `sweep_grid` (sweep analysis) | on the hackrf_sweep tuning grid | artifact unless seen in IQ |

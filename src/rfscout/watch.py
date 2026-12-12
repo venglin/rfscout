@@ -2,7 +2,7 @@
 appears, close it when the signal has been gone for a while, then identify the recording.
 
 Typical uses: radiosondes on 400-406 MHz for a few hours, an ISM band overnight, a repeater
-output during the evening. One HackRF stream (default 8 Msps) feeds a single FFT channelizer, so
+output during the evening. One receiver stream (default 8 Msps; HackRF or UHD device) feeds a single FFT channelizer, so
 many simultaneous channels cost little. Outputs in OUTDIR:
 
     log.jsonl              events: wait, start, peaks (once a minute), open, close, identify, stat, restart, done
@@ -21,7 +21,8 @@ import numpy as np
 import scipy.fft as sfft
 from scipy import signal
 
-from . import hackrf, iq, scan
+from . import iq, scan
+from .radio import Radio
 from .dsp import Channelizer
 
 
@@ -87,7 +88,9 @@ class Watcher:
         c = self.ch.add(k, k * 1e3 - self.fc, self.out_rate)
         n0 = os.path.getsize(base + '.c64') // 8 if os.path.exists(base + '.c64') else 0
         c.update(last=time.time(), n=n0, fh=open(base + '.c64', 'ab'), ih=open(base + '.idx', 'a'), opened=time.time())
-        iq.write_meta(base + '.c64', c['out_fs'], self.fc + c['f_offset'], 'cf32', source_fc=self.fc, source_fs=self.fs)
+        rad = getattr(self, 'radio', None)
+        iq.write_meta(base + '.c64', c['out_fs'], self.fc + c['f_offset'], 'cf32', hw=rad.hw if rad else 'HackRF One',
+                      source_fc=self.fc, source_fs=self.fs, **(rad.settings() if rad else {}))
         self.chans[k] = c
         self.log(ev='open', f_khz=k, snr_db=round(snr, 1), width_khz=round(w / 1e3, 1))
 
@@ -152,13 +155,16 @@ class Watcher:
             self.ch.process(x)
         self.nsamp += len(x)
 
-    def run(self, seconds: float, lna: int = 32, vga: int = 30, amp: bool = False, force_khz: list | None = None):
-        hackrf.keep_awake(True)
-        self.log(ev='start', fc=self.fc, fs=self.fs, seconds=round(seconds))
+    def run(self, seconds: float, lna: int = 32, vga: int = 30, amp: bool = False, force_khz: list | None = None,
+            radio: Radio | None = None):
+        rad = radio or Radio('hackrf', lna, vga, amp)
+        self.radio = rad
+        rad.keep_awake(True)
+        self.log(ev='start', fc=self.fc, fs=self.fs, seconds=round(seconds), receiver=rad.settings())
         for k in force_khz or []:
             self.open_ch(int(k), 0.0, 0.0)
             self.chans[int(k)]['forced'] = True
-        st = hackrf.Stream(self.fc, self.fs, self.ch.hop, seconds, lna, vga, amp, log=self.log)
+        st = rad.stream(self.fc, self.fs, self.ch.hop, seconds, log=self.log)
         last_stat = time.time()
         try:
             for _, x in st:
@@ -177,13 +183,13 @@ class Watcher:
             for k in list(self.chans):
                 self.close_ch(k)
             self.log(ev='done', seconds=round(self.nsamp / self.fs), channels=len(self.results))
-            hackrf.keep_awake(False)
+            rad.keep_awake(False)
         return self.results
 
 
 def run_window(out: str, fc: float, start: str | None, end: str | None, seconds: float | None, **kw) -> list:
     """Wait for START (HH:MM local, today or tomorrow) if given, then watch until END or for SECONDS."""
-    run_kw = {k: kw.pop(k) for k in ('lna', 'vga', 'amp', 'force_khz') if k in kw}
+    run_kw = {k: kw.pop(k) for k in ('lna', 'vga', 'amp', 'force_khz', 'radio') if k in kw}
     w = Watcher(out, fc, **kw)
     now = dt.datetime.now()
     t0 = at_time(start, now - dt.timedelta(minutes=1)) if start else now

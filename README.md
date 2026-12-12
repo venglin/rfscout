@@ -1,8 +1,8 @@
 # rfscout
 
-**Scan the radio spectrum with a HackRF One and find out what is on the air.**
+**Scan the radio spectrum with a HackRF One or a USRP B200/B210 and find out what is on the air.**
 
-rfscout turns an SDR recording, or a live HackRF, into a list of signals. Each signal gets a
+rfscout turns an SDR recording, or a live receiver, into a list of signals. Each signal gets a
 label, a confidence and the evidence behind it. For example:
 
 ```
@@ -28,8 +28,8 @@ JSON with `--json`. Commands are non-interactive and use meaningful exit codes. 
 [AGENTS.md](AGENTS.md).
 
 * Pure Python: **numpy + scipy** only (matplotlib optional for PNGs).
-* HackRF access goes through the stock `hackrf_transfer` / `hackrf_sweep` tools, so no driver
-  bindings are needed.
+* HackRF access goes through the stock `hackrf_transfer` / `hackrf_sweep` tools; USRP B200/B210
+  (and clones) through the UHD C library loaded with ctypes. No driver bindings to build.
 * Offline analysis works on any SDR's recordings (cs8, cu8, cs16, cf32, SigMF).
 * MIT licence.
 
@@ -47,6 +47,34 @@ For live commands you need the HackRF tools on the PATH:
 * Windows: PothosSDR, found automatically in `C:\Program Files\PothosSDR\bin`
 
 Or set `RFSCOUT_HACKRF_BIN` to the folder that holds them.
+
+### USRP B200 / B210 (UHD)
+
+Install UHD 4.x with its FPGA images (Windows: the Ettus installer, found automatically in
+`C:\Program Files\UHD\bin`; Linux: `apt install libuhd4.x uhd-host` then
+`uhd_images_downloader`; macOS: `brew install uhd`). rfscout loads the UHD library directly;
+set `RFSCOUT_UHD_LIB` if it lives elsewhere. Then add `--device uhd` to any live command, or set
+`RFSCOUT_DEVICE=uhd`:
+
+```bash
+rfscout doctor                                               # lists HackRFs and UHD devices
+rfscout capture --device uhd --freq 433.92M --rate 8M --gain 50 --out cap.cs16
+rfscout sweep log --device uhd --range 144M:182M --hours 4 --bin 6.25k --out vhf/
+```
+
+Differences from the HackRF:
+* One RX gain, `--gain` (B210: 0-76 dB, default 50), instead of `--lna/--vga/--amp`.
+  `--antenna` picks the port (`RX2` default, or `TX/RX`), `--uhd-args` the device
+  (`serial=...`).
+* Recordings are **cs16** (12-bit ADC) and their sidecar names the hardware and its clocks,
+  so `scan` flags clock harmonics on the right grid (multiples of 40 MHz and of the master
+  clock instead of the HackRF's 2.5 MHz).
+* The master clock is picked so the FPGA decimation is even (8 Msps -> 32 MHz).
+* `sweep log` retunes the radio (no hackrf_sweep equivalent): 30.72 Msps per tuning, about
+  11.7 MHz used per tuning on the upper side of the LO, 4 FFTs averaged per row. Around 30
+  sweeps/s for 40 MHz with 6.25 kHz bins (hackrf_sweep: about 200), with a much quieter floor.
+  `--rate` changes the per-tuning sample rate.
+* Opening the device takes about 6 s (the FPGA image is loaded each time).
 
 ## Quick start
 
@@ -77,14 +105,14 @@ Frequencies accept suffixes: `433.92M`, `100k`, `2.4G`, `8e6`.
 
 ## Commands
 
-| Command | Needs HackRF | What it does |
+| Command | Needs a receiver | What it does |
 |---|---|---|
-| `doctor` | no (checks it) | Versions, tool paths, connected devices. Exit 3 if no HackRF. |
-| `capture` | yes | Record cs8 IQ plus a SigMF-style `.sigmf-meta` sidecar. |
+| `doctor` | no (checks it) | Versions, tool paths, connected HackRFs and UHD devices. Exit 3 if none. |
+| `capture` | yes | Record IQ (HackRF cs8, UHD cs16) plus a SigMF-style `.sigmf-meta` sidecar. |
 | `scan FILE` | no | Detect every signal, flag artifacts, identify each one. Optional PNG. |
 | `identify FILE` | no | Detailed analysis of one signal: features, protocol search, evidence. |
 | `survey` | yes | Capture a range in tiles that keep the DC spike out, then scan each tile. |
-| `verify` | yes | Retune test (real signals stay put, artifacts move) and LNA-step test (intermodulation changes 2-3 dB per dB). |
+| `verify` | yes | Retune test (real signals stay put, artifacts move) and gain-step test (intermodulation changes 2-3 dB per dB). |
 | `watch` | yes | Unattended multi-channel recorder for hours. A channel opens when a signal appears and closes when it goes quiet. Each recording is then identified. |
 | `sweep log` / `sweep analyze` | log: yes | Duty-cycle logging over hours with constant memory, then emitter extraction with activity statistics and waterfalls. |
 | `passes` | no | Satellite passes from TLEs with Doppler (Keplerian + J2, no dependencies). |
@@ -142,8 +170,9 @@ These were tested on synthetic signals only. Field reports are welcome.
 
 ## Limitations
 
-* HackRF only for live work (8-bit ADC, about 50 dB dynamic range). Recordings from other SDRs can
-  be analysed offline.
+* Live work needs a HackRF One (8-bit ADC, about 50 dB dynamic range) or a UHD B200-series USRP
+  (12-bit). The artifact knowledge (USB humps, sweep grid) comes from the HackRF; the B210 support
+  is newer and was checked on one B210 clone. Recordings from other SDRs can be analysed offline.
 * Classification is rule-based and tuned on the systems above. Unknown systems come out as a
   physical-layer description, not a name.
 * Weak or short signals (under about 8 dB SNR, or a few ms) give uncertain symbol rates. The

@@ -95,14 +95,15 @@ Signals that were not analysed get `classification.label` set to `artifact?` (fl
 
 ## `rfscout.survey/1` (`survey`)
 
-`range_hz`, `seconds_per_tile`, `fs_hz`, `bands` (overlapping band-plan entries), `tiles[]`
+`range_hz`, `seconds_per_tile`, `fs_hz`, `receiver` (`device` plus its gains), `bands` (overlapping band-plan entries), `tiles[]`
 (`fc_hz`, `lo_hz`, `hi_hz`, `file`, `clip_fraction`, `warnings`), `signals[]` (as in scan),
 `warnings[]`.
 
 ## `rfscout.verify/1` (`verify`)
 
-`f_hz`, `width_hz`, `tunings[]` (`fc_hz`, `level_db`, `snr_db`, `maxhold_snr_db`, `peak_hz`),
-`verdict` (text), optional `note`, and optional `gain_test` (`lna_step_db`, `level_change_db`,
+`f_hz`, `width_hz`, `receiver`, `tunings[]` (`fc_hz`, `level_db`, `snr_db`, `maxhold_snr_db`, `peak_hz`),
+`verdict` (text), optional `note`, and optional `gain_test` (`gain_step_db`, `lna_step_db` (same
+value, kept for compatibility), `level_change_db`,
 `floor_change_db`, `db_per_db`, `verdict`).
 
 ## `rfscout.watch/1` (`watch`) and `log.jsonl`
@@ -114,7 +115,7 @@ The result has `out` and `channels[]`. Each channel has `f_khz` plus the classif
 | `ev` | Extra fields |
 |---|---|
 | `wait` | `start`, `seconds` |
-| `start` | `fc`, `fs`, `seconds` |
+| `start` | `fc`, `fs`, `seconds`, `receiver` |
 | `stdout_mode` | `crlf_repair` |
 | `peaks` | once a minute: `top` [[MHz, dB]...], `cand` |
 | `open` | `f_khz`, `snr_db`, `width_khz` |
@@ -122,7 +123,8 @@ The result has `out` and `channels[]`. Each channel has `f_khz` plus the classif
 | `identify` | `f_khz`, `label`, `confidence`, `summary`, `protocols` |
 | `identify_error` | |
 | `stat` | every 30 s: `backlog_s` (worst input backlog; should stay near 0), `proc_s`, `samples_s`, `open` |
-| `restart` | the device stream restarted after a USB hiccup |
+| `restart` | the HackRF stream restarted after a USB hiccup |
+| `overflow` | UHD: samples were lost (host too slow); `samples` delivered so far |
 | `done` | |
 
 Per channel the watcher writes:
@@ -151,8 +153,8 @@ Per channel the watcher writes:
 | Schema | Fields |
 |---|---|
 | `rfscout.passes/1` | `start`, `hours`, `min_el_deg`, `passes[]` (`satellite`, `norad`, `aos`/`tca`/`los` as ISO local time plus `_unix`, `max_el_deg`, `az_aos_deg`, `az_tca_deg`, `az_los_deg`, `range_tca_km`, `tle_age_days`, optional `doppler_aos_hz`/`doppler_los_hz`) |
-| `rfscout.doctor/1` | `version`, package versions, `tools`, `devices[]`, `ok` |
+| `rfscout.doctor/1` | `version`, package versions, `tools`, `devices[]` (HackRF), `uhd` (`tools.uhd` library path, `devices[]` with `serial`, `product`, `name`, `type`), `ok` |
 | `rfscout.bands/1` | `f_hz`, `bands[]` |
-| `rfscout.capture/1` | `path`, `fc`, `fs`, `samples`, `start_unix`, gains, `meta` |
+| `rfscout.capture/1` | `path`, `fc`, `fs`, `samples`, `start_unix`, `device` plus its gains (`lna`/`vga`/`amp` or `gain`/`antenna`), `format`, `meta`; UHD also `overflows`, `device_name` |
 | `rfscout.synth/1` | `kind`, `path`, `fs_hz`, `seconds` |
 | `rfscout.selftest/1` | `snr_db`, `passed`, `total`, `results[]` |

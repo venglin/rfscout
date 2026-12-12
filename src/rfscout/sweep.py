@@ -1,4 +1,5 @@
-"""Long unattended hackrf_sweep logging (hours) and analysis of activity over time.
+"""Long unattended sweep logging (hours; hackrf_sweep, or retuning sweeps on a UHD device) and analysis
+of activity over time.
 
 Logger (``log``): the bin set is fixed from the first complete sweeps; for each interval one row
 is appended (constant memory, append-only, safe to interrupt) to:
@@ -23,16 +24,19 @@ import time
 import numpy as np
 from scipy.ndimage import percentile_filter
 
-from . import artifacts, bands, hackrf
+from . import artifacts, bands
+from .radio import Radio
 
 THR_DB = 8.0
 SCHEMA = 'rfscout.sweep/1'
 
 
 def log(out: str, f_lo_mhz: int, f_hi_mhz: int, seconds: float, interval_s: float = 10.0,
-        bin_hz: float = 25e3, lna: int = 32, vga: int = 30, amp: bool = False, status=None) -> dict:
+        bin_hz: float = 25e3, lna: int = 32, vga: int = 30, amp: bool = False, status=None,
+        radio: Radio | None = None, rate: float | None = None) -> dict:
+    rad = radio or Radio('hackrf', lna, vga, amp)
     os.makedirs(out, exist_ok=True)
-    hackrf.keep_awake(True)
+    rad.keep_awake(True)
     lg = open(os.path.join(out, 'log.jsonl'), 'a')
 
     def L(**k):
@@ -41,8 +45,12 @@ def log(out: str, f_lo_mhz: int, f_hi_mhz: int, seconds: float, interval_s: floa
         lg.flush()
         if status:
             status(k)
-    json.dump(dict(f_lo_mhz=f_lo_mhz, f_hi_mhz=f_hi_mhz, bin_hz=bin_hz, interval_s=interval_s, thr_db=THR_DB,
-                   lna=lna, vga=vga, amp=amp, start=time.time()), open(os.path.join(out, 'params.json'), 'w'))
+    prm = dict(f_lo_mhz=f_lo_mhz, f_hi_mhz=f_hi_mhz, bin_hz=bin_hz, interval_s=interval_s, thr_db=THR_DB,
+               **rad.settings(), start=time.time())
+    if rad.is_uhd:
+        from . import uhd
+        prm['sweep_rate'] = rate or uhd.SWEEP_RATE
+    json.dump(prm, open(os.path.join(out, 'params.json'), 'w'))
     key2idx: dict = {}
     cache: dict = {}
     F = None
@@ -98,7 +106,7 @@ def log(out: str, f_lo_mhz: int, f_hi_mhz: int, seconds: float, interval_s: floa
     L(ev='start', f_lo_mhz=f_lo_mhz, f_hi_mhz=f_hi_mhz, seconds=seconds)
     try:
         while time.time() - t0 < seconds:
-            for lo, bw, v in hackrf.sweep_lines(f_lo_mhz, f_hi_mhz, bin_hz, lna, vga, amp):
+            for lo, bw, v in rad.sweep_lines(f_lo_mhz, f_hi_mhz, bin_hz, rate):
                 if F is None:
                     if first_lo is None:
                         first_lo = lo
@@ -138,7 +146,7 @@ def log(out: str, f_lo_mhz: int, f_hi_mhz: int, seconds: float, interval_s: floa
             flush(time.time())
             rows += 1
         L(ev='done', rows=rows, restarts=restarts)
-        hackrf.keep_awake(False)
+        rad.keep_awake(False)
     return {'out': out, 'rows': rows, 'restarts': restarts}
 
 
@@ -158,8 +166,9 @@ def analyze(run: str, out: str | None = None, band_list: list | None = None, dmi
     cnt, mx, fl = mm('cnt.u16', np.uint16), mm('mx.f16', np.float16), mm('fl.f16', np.float16)
     sel = np.ones(NB, bool)
     pp = os.path.join(run, 'params.json')
-    if not band_list and os.path.exists(pp):          # hackrf_sweep covers whole 20 MHz steps: crop to the request
-        prm = json.load(open(pp))
+    prm = json.load(open(pp)) if os.path.exists(pp) else {}
+    hackrf_grid = prm.get('device', 'hackrf') == 'hackrf'     # tuning-grid lines are a hackrf_sweep artifact
+    if not band_list and prm:                         # hackrf_sweep covers whole 20 MHz steps: crop to the request
         band_list = [(prm['f_lo_mhz'] * 1e6, prm['f_hi_mhz'] * 1e6)]
     if band_list:
         sel[:] = False
@@ -204,7 +213,7 @@ def analyze(run: str, out: str | None = None, band_list: list | None = None, dmi
                  last_h=round(float(t_h[on][-1]), 3) if on.any() else None, flags=[])
         e['kind'] = ('continuous' if e['frac_intervals_on'] > 0.95 and e['duty_mean'] > 0.8 else
                      'intermittent' if e['frac_intervals_on'] > 0.05 else 'rare')
-        if artifacts.sweep_grid_spur(Fs[i], Fs[j], bw, e['frac_intervals_on'] > 0.9):
+        if hackrf_grid and artifacts.sweep_grid_spur(Fs[i], Fs[j], bw, e['frac_intervals_on'] > 0.9):
             e['flags'].append('sweep_grid')
         e['bands'] = bands.names(e['f_hz'])
         e['_act'] = act

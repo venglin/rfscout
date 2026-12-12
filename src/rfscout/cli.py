@@ -1,7 +1,7 @@
 """rfscout command line. Every command prints a human-readable summary, or JSON with --json
 (stable schemas, see docs/json-output.md). Progress and logs go to stderr, results to stdout.
 
-Exit codes: 0 ok, 1 error, 2 bad usage, 3 HackRF not available.
+Exit codes: 0 ok, 1 error, 2 bad usage, 3 receiver (HackRF / UHD) not available.
 """
 from __future__ import annotations
 
@@ -116,7 +116,8 @@ def print_identify(r: dict) -> None:
 # ----------------------------------------------------------------------------- commands
 
 def cmd_doctor(a):
-    from . import hackrf
+    from . import hackrf, uhd
+    from .radio import device_name
     r = {'schema': 'rfscout.doctor/1', 'version': __version__, 'python': sys.version.split()[0],
          'numpy': np.__version__}
     import scipy
@@ -127,7 +128,11 @@ def cmd_doctor(a):
     except ImportError:
         r['matplotlib'] = None
     r.update(hackrf.info())
-    r['ok'] = bool(r['tools'].get('hackrf_transfer')) and bool(r['devices'])
+    r['uhd'] = uhd.info(a.uhd_args or '')
+    hk_ok = bool(r['tools'].get('hackrf_transfer')) and bool(r['devices'])
+    uhd_ok = bool(r['uhd']['tools'].get('uhd')) and bool(r['uhd']['devices'])
+    want = device_name(a.device) if (a.device or os.environ.get('RFSCOUT_DEVICE')) else None
+    r['ok'] = {'hackrf': hk_ok, 'uhd': uhd_ok, None: hk_ok or uhd_ok}[want]
 
     def human(r):
         print(f"rfscout {r['version']}  python {r['python']}  numpy {r['numpy']}  scipy {r['scipy']}  "
@@ -137,9 +142,17 @@ def cmd_doctor(a):
         for d in r['devices']:
             print(f"  device: serial {d.get('serial', '?')}  firmware {d.get('firmware', '?')}")
         if not r['devices']:
-            print('  no HackRF found (offline commands still work: scan, identify, sweep analyze, passes, bands, synth)')
+            print('  no HackRF found')
         if r.get('busy'):
             print('  HackRF is busy (another program is using it)')
+        u = r['uhd']
+        print(f"  {'uhd library':16s} {u['tools'].get('uhd') or 'NOT FOUND'}")
+        for d in u['devices']:
+            print(f"  device: USRP {d.get('product', '?')}  serial {d.get('serial', '?')}  name {d.get('name', '')}  (use --device uhd)")
+        if u['tools'].get('uhd') and not u['devices']:
+            print('  no UHD device found')
+        if not r['ok']:
+            print('  (offline commands still work: scan, identify, sweep analyze, passes, bands, synth)')
     emit(a, r, human)
     return 0 if r['ok'] else 3
 
@@ -157,11 +170,16 @@ def cmd_bands(a):
 
 
 def cmd_capture(a):
-    from . import hackrf, iq
-    out = a.out or f"cap_{a.freq/1e6:.3f}MHz_{time.strftime('%Y%m%d_%H%M%S')}.cs8"
-    err(f"capturing {a.seconds} s at {mhz(a.freq)} MHz, {a.rate/1e6:g} Msps -> {out}")
-    cap = hackrf.capture(out, a.freq, a.rate, a.seconds, a.lna, a.vga, a.amp)
-    iq.write_meta(out, a.rate, a.freq, 'cs8', cap['start_unix'], lna=a.lna, vga=a.vga, amp=a.amp)
+    from . import iq
+    from .radio import Radio
+    rad = Radio.from_args(a)
+    out = a.out or f"cap_{a.freq/1e6:.3f}MHz_{time.strftime('%Y%m%d_%H%M%S')}{rad.ext}"
+    if iq.EXT_FORMAT.get(os.path.splitext(out)[1].lower(), rad.fmt) != rad.fmt:
+        err(f"error: {rad.hw} records {rad.fmt}; use a {rad.ext} file name")
+        return 2
+    err(f"capturing {a.seconds} s at {mhz(a.freq)} MHz, {a.rate/1e6:g} Msps ({rad.hw}) -> {out}")
+    cap = rad.capture(out, a.freq, a.rate, a.seconds)
+    rad.write_meta(out, a.rate, a.freq, cap['start_unix'])
     r = {'schema': 'rfscout.capture/1', **cap, 'meta': iq.meta_path(out)}
     emit(a, r, lambda r: print(f"wrote {r['path']} ({r['samples']/r['fs']:.1f} s) + {r['meta']}"))
     return 0
@@ -196,8 +214,9 @@ def cmd_identify(a):
 
 def cmd_survey(a):
     from . import live
+    from .radio import Radio
     r = live.survey(a.range[0], a.range[1], a.seconds, a.rate, a.out, a.keep, a.lna, a.vga, a.amp,
-                    not a.no_identify, progress=err)
+                    not a.no_identify, progress=err, radio=Radio.from_args(a))
 
     def human(r):
         print(f"survey {mhz(r['range_hz'][0])}-{mhz(r['range_hz'][1])} MHz, {len(r['tiles'])} tile(s) x {r['seconds_per_tile']} s")
@@ -212,7 +231,8 @@ def cmd_survey(a):
 
 def cmd_verify(a):
     from . import live
-    r = live.verify(a.at, a.width, a.seconds, a.rate, a.gain_test, a.lna, a.vga, a.amp, a.keep)
+    from .radio import Radio
+    r = live.verify(a.at, a.width, a.seconds, a.rate, a.gain_test, a.lna, a.vga, a.amp, a.keep, radio=Radio.from_args(a))
 
     def human(r):
         print(f"verify {mhz(r['f_hz'])} MHz:")
@@ -223,16 +243,17 @@ def cmd_verify(a):
             print(f"  note: {r['note']}")
         if 'gain_test' in r:
             g = r['gain_test']
-            print(f"  gain test: LNA -{g['lna_step_db']} dB -> level -{g['level_change_db']} dB ({g['db_per_db']} dB/dB): {g['verdict']}")
+            print(f"  gain test: gain -{g['gain_step_db']} dB -> level -{g['level_change_db']} dB ({g['db_per_db']} dB/dB): {g['verdict']}")
     emit(a, r, human)
     return 0
 
 
 def cmd_watch(a):
     from . import watch
+    from .radio import Radio
     res = watch.run_window(a.out, a.freq, a.start, a.end, a.seconds, fs=a.rate, thr_db=a.thr, min_width=a.min_width,
                            max_width=a.max_width, persist=a.persist, close_after=a.close_after, out_rate=a.out_rate,
-                           identify=not a.no_identify, lna=a.lna, vga=a.vga, amp=a.amp, force_khz=a.force,
+                           identify=not a.no_identify, lna=a.lna, vga=a.vga, amp=a.amp, force_khz=a.force, radio=Radio.from_args(a),
                            status=(lambda k: print(json.dumps(k, default=_jsonable), file=sys.stderr, flush=True)) if not a.quiet else None)
     r = {'schema': 'rfscout.watch/1', 'out': a.out, 'channels': res}
 
@@ -246,8 +267,11 @@ def cmd_watch(a):
 
 def cmd_sweep_log(a):
     from . import sweep
-    r = sweep.log(a.out, int(a.range[0] / 1e6), int(np.ceil(a.range[1] / 1e6)), a.hours * 3600, a.interval, a.bin,
-                  a.lna, a.vga, a.amp, status=None if a.quiet else (lambda k: err(json.dumps(k))))
+    from .radio import Radio
+    rad = Radio.from_args(a)
+    lo, hi = (a.range[0] / 1e6, a.range[1] / 1e6) if rad.is_uhd else (int(a.range[0] / 1e6), int(np.ceil(a.range[1] / 1e6)))
+    r = sweep.log(a.out, lo, hi, a.hours * 3600, a.interval, a.bin, a.lna, a.vga, a.amp,
+                  status=None if a.quiet else (lambda k: err(json.dumps(k))), radio=rad, rate=a.rate)
     emit(a, {'schema': 'rfscout.sweep_log/1', **r}, lambda r: print(f"{r['rows']} intervals written to {r['out']} ({r['restarts']} restarts)"))
     return 0
 
@@ -369,7 +393,8 @@ def cmd_selftest(a):
 # ----------------------------------------------------------------------------- parser
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog='rfscout', description='Scan the spectrum with a HackRF One and identify signals.')
+    p = argparse.ArgumentParser(prog='rfscout', description='Scan the spectrum with a HackRF One or a USRP B2x0 (UHD) '
+                                'and identify signals.')
     p.add_argument('--version', action='version', version=f'rfscout {__version__}')
     sub = p.add_subparsers(dest='cmd', required=True, metavar='COMMAND')
 
@@ -378,10 +403,17 @@ def build_parser() -> argparse.ArgumentParser:
         if out_json:
             sp.add_argument('--out-json', metavar='PATH', help='also write the JSON result to a file')
 
+    def device(sp):
+        sp.add_argument('--device', help='receiver: hackrf (default, or $RFSCOUT_DEVICE) or uhd (USRP B200/B210 and clones)')
+        sp.add_argument('--uhd-args', default='', help='UHD device args, e.g. serial=<serial> (default: first device)')
+
     def gains(sp):
-        sp.add_argument('--lna', type=int, default=32, help='LNA (IF) gain 0-40 dB, step 8 (default 32)')
-        sp.add_argument('--vga', type=int, default=30, help='VGA (baseband) gain 0-62 dB, step 2 (default 30)')
-        sp.add_argument('--amp', action='store_true', help='enable the +14 dB RF amplifier (beware of overload)')
+        device(sp)
+        sp.add_argument('--lna', type=int, default=32, help='HackRF LNA (IF) gain 0-40 dB, step 8 (default 32)')
+        sp.add_argument('--vga', type=int, default=30, help='HackRF VGA (baseband) gain 0-62 dB, step 2 (default 30)')
+        sp.add_argument('--amp', action='store_true', help='HackRF: enable the +14 dB RF amplifier (beware of overload)')
+        sp.add_argument('--gain', type=float, help='UHD RX gain in dB (B210: 0-76, default 50)')
+        sp.add_argument('--antenna', default='RX2', help='UHD RX antenna port (default RX2; B210 also TX/RX)')
 
     def filein(sp):
         sp.add_argument('file', help='IQ recording (.cs8 .cu8 .cs16 .cf32/.c64, or .sigmf-data)')
@@ -389,7 +421,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument('--rate', type=freq, help='sample rate (if no sidecar)')
         sp.add_argument('--format', choices=['cs8', 'cu8', 'cs16', 'cf32'], help='sample format (default: from extension)')
 
-    s = sub.add_parser('doctor', help='check installation and HackRF')
+    s = sub.add_parser('doctor', help='check installation and receivers (HackRF, UHD)')
+    device(s)
     common(s)
     s.set_defaults(fn=cmd_doctor)
 
@@ -398,11 +431,11 @@ def build_parser() -> argparse.ArgumentParser:
     common(s)
     s.set_defaults(fn=cmd_bands)
 
-    s = sub.add_parser('capture', help='record IQ with the HackRF (cs8 + .sigmf-meta)')
+    s = sub.add_parser('capture', help='record IQ (HackRF: cs8, UHD: cs16; + .sigmf-meta)')
     s.add_argument('--freq', type=freq, required=True)
     s.add_argument('--rate', type=freq, default=8e6)
     s.add_argument('--seconds', type=float, default=10)
-    s.add_argument('--out', help='output .cs8 path')
+    s.add_argument('--out', help='output path (.cs8 for HackRF, .cs16 for UHD)')
     gains(s)
     common(s)
     s.set_defaults(fn=cmd_capture)
@@ -473,7 +506,7 @@ def build_parser() -> argparse.ArgumentParser:
     common(s)
     s.set_defaults(fn=cmd_watch)
 
-    s = sub.add_parser('sweep', help='long hackrf_sweep logging and activity analysis')
+    s = sub.add_parser('sweep', help='long sweep logging (hackrf_sweep or UHD) and activity analysis')
     ss = s.add_subparsers(dest='sweep_cmd', required=True, metavar='SUBCOMMAND')
     t = ss.add_parser('log', help='live: log duty cycle over hours')
     t.add_argument('--range', type=frange, required=True)
@@ -481,6 +514,7 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument('--out', required=True)
     t.add_argument('--bin', type=freq, default=25e3, help='bin width (default 25k)')
     t.add_argument('--interval', type=float, default=10, help='seconds per stored row (default 10)')
+    t.add_argument('--rate', type=freq, help='UHD: sample rate per tuning (default 30.72M; each tuning covers ~0.38x of it)')
     t.add_argument('--quiet', action='store_true')
     gains(t)
     common(t)
@@ -532,7 +566,7 @@ def main(argv=None) -> int:
     try:
         return a.fn(a) or 0
     except DeviceError as e:
-        err(f"HackRF: {e}")
+        err(f"receiver: {e}")
         return 3
     except (ValueError, FileNotFoundError) as e:
         err(f"error: {e}")

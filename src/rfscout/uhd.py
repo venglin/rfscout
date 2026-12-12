@@ -1,0 +1,514 @@
+"""Ettus USRP (B200/B210 and compatible clones) access through the UHD C API, loaded with ctypes.
+
+No compiled extension and no Python UHD bindings are needed: only the UHD library itself
+(``uhd.dll`` / ``libuhd.so`` / ``libuhd.dylib``), as shipped by the Ettus installers and distro
+packages. The library is found via $RFSCOUT_UHD_LIB (a file or a directory), the usual install
+dirs, then the system library search path.
+
+Same interface as ``hackrf``: ``info``, ``capture``, ``Stream``, ``sweep_lines``.
+
+* Samples are received as sc16 (12-bit ADC values scaled to 16 bits by UHD). ``capture`` writes
+  them unchanged (cs16 files); ``Stream`` yields complex64 in the same scale.
+* One overall RX gain (B210: 0-76 dB) replaces the HackRF LNA/VGA/amp settings.
+* ``sweep_lines`` emulates hackrf_sweep: the band is covered by retuning, and each tuning
+  contributes one segment on the upper side of the LO (DC offset residue and the image of the
+  other side stay outside). Rows have the hackrf_sweep shape (low edge, bin width, dB values),
+  so the sweep logger works unchanged.
+"""
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+import os
+import queue
+import sys
+import threading
+import time
+
+import numpy as np
+
+from .hackrf import DeviceError, keep_awake  # noqa: F401  (re-exported: same error type for all devices)
+
+GAIN_RANGE = (0.0, 76.0)          # B200/B210; other devices are clipped by UHD itself
+DEFAULT_GAIN = 50.0               # B210 front end: external noise dominates from ~30 dB up
+DEFAULT_ANTENNA = 'RX2'
+SWEEP_RATE = 30.72e6              # sweep_lines sample rate: master clock 61.44 MHz, decimation 2.
+                                  # (40 Msps runs the FPGA at decimation 1 and showed tuning-dependent
+                                  # wideband humps on a B210; 30.72 Msps was clean.)
+
+WIN_DEFAULT_DIRS = [r'C:\Program Files\UHD\bin', r'C:\Program Files (x86)\UHD\bin',
+                    r'C:\Program Files\PothosSDR\bin']
+POSIX_DEFAULT_DIRS = ['/usr/local/lib', '/usr/lib', '/usr/lib/x86_64-linux-gnu', '/usr/lib/aarch64-linux-gnu',
+                      '/opt/homebrew/lib', '/opt/local/lib']
+
+_STREAM_START, _STREAM_STOP, _STREAM_NUM_DONE = 97, 111, 100
+_POLICY_AUTO = 65
+_MD_ERRORS = {0x0: 'none', 0x1: 'timeout', 0x2: 'late_command', 0x4: 'broken_chain', 0x8: 'overflow',
+              0xC: 'alignment', 0xF: 'bad_packet'}
+
+
+class _StreamArgs(ctypes.Structure):
+    _fields_ = [('cpu_format', ctypes.c_char_p), ('otw_format', ctypes.c_char_p), ('args', ctypes.c_char_p),
+                ('channel_list', ctypes.POINTER(ctypes.c_size_t)), ('n_channels', ctypes.c_int)]
+
+
+class _StreamCmd(ctypes.Structure):
+    _fields_ = [('stream_mode', ctypes.c_int), ('num_samps', ctypes.c_size_t), ('stream_now', ctypes.c_bool),
+                ('time_spec_full_secs', ctypes.c_int64), ('time_spec_frac_secs', ctypes.c_double)]
+
+
+class _TuneRequest(ctypes.Structure):
+    _fields_ = [('target_freq', ctypes.c_double), ('rf_freq_policy', ctypes.c_int), ('rf_freq', ctypes.c_double),
+                ('dsp_freq_policy', ctypes.c_int), ('dsp_freq', ctypes.c_double), ('args', ctypes.c_char_p)]
+
+
+class _TuneResult(ctypes.Structure):
+    _fields_ = [('clipped_rf_freq', ctypes.c_double), ('target_rf_freq', ctypes.c_double),
+                ('actual_rf_freq', ctypes.c_double), ('target_dsp_freq', ctypes.c_double),
+                ('actual_dsp_freq', ctypes.c_double)]
+
+
+_lib = None
+_lib_path = None
+
+
+def _candidates() -> list[str]:
+    names = {'win32': ['uhd.dll'], 'darwin': ['libuhd.dylib']}.get(sys.platform, ['libuhd.so', 'libuhd.so.4'])
+    out = []
+    env = os.environ.get('RFSCOUT_UHD_LIB')
+    if env:
+        out += [env] if os.path.isfile(env) else [os.path.join(env, n) for n in names]
+    dirs = WIN_DEFAULT_DIRS if sys.platform == 'win32' else POSIX_DEFAULT_DIRS
+    out += [os.path.join(d, n) for d in dirs for n in names]
+    found = ctypes.util.find_library('uhd')
+    if found:
+        out.append(found)
+    return out
+
+
+def load(required: bool = True):
+    """Load the UHD library once; returns the ctypes handle (or None if not found and not required)."""
+    global _lib, _lib_path
+    if _lib is not None:
+        return _lib
+    errors = []
+    for c in _candidates():
+        if os.path.isabs(c) and not os.path.isfile(c):
+            continue
+        try:
+            if sys.platform == 'win32' and os.path.isabs(c):
+                os.add_dll_directory(os.path.dirname(c))      # libusb and friends live next to uhd.dll
+            lib = ctypes.CDLL(c)
+        except OSError as e:
+            errors.append(f"{c}: {e}")
+            continue
+        _declare(lib)
+        _lib, _lib_path = lib, c
+        return lib
+    if required:
+        raise DeviceError('UHD library not found; install UHD or set RFSCOUT_UHD_LIB'
+                          + (f" ({'; '.join(errors)})" if errors else ''))
+    return None
+
+
+def _declare(L) -> None:
+    vp, sz, cp, d, i = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_double, ctypes.c_int
+    P = ctypes.POINTER
+    sig = {
+        'uhd_get_last_error': [cp, sz],
+        'uhd_string_vector_make': [P(vp)], 'uhd_string_vector_free': [P(vp)],
+        'uhd_string_vector_size': [vp, P(sz)], 'uhd_string_vector_at': [vp, sz, cp, sz],
+        'uhd_usrp_find': [cp, P(vp)],
+        'uhd_usrp_make': [P(vp), cp], 'uhd_usrp_free': [P(vp)], 'uhd_usrp_last_error': [vp, cp, sz],
+        'uhd_usrp_get_mboard_name': [vp, sz, cp, sz],
+        'uhd_usrp_set_rx_rate': [vp, d, sz], 'uhd_usrp_get_rx_rate': [vp, sz, P(d)],
+        'uhd_usrp_set_rx_freq': [vp, P(_TuneRequest), sz, P(_TuneResult)], 'uhd_usrp_get_rx_freq': [vp, sz, P(d)],
+        'uhd_usrp_set_rx_gain': [vp, d, sz, cp], 'uhd_usrp_get_rx_gain': [vp, sz, cp, P(d)],
+        'uhd_usrp_set_rx_agc': [vp, ctypes.c_bool, sz],
+        'uhd_usrp_set_rx_antenna': [vp, cp, sz],
+        'uhd_usrp_set_rx_bandwidth': [vp, d, sz], 'uhd_usrp_get_rx_bandwidth': [vp, sz, P(d)],
+        'uhd_usrp_set_rx_dc_offset_enabled': [vp, ctypes.c_bool, sz],
+        'uhd_usrp_get_rx_stream': [vp, P(_StreamArgs), vp],
+        'uhd_rx_streamer_make': [P(vp)], 'uhd_rx_streamer_free': [P(vp)],
+        'uhd_rx_streamer_max_num_samps': [vp, P(sz)],
+        'uhd_rx_streamer_issue_stream_cmd': [vp, P(_StreamCmd)],
+        'uhd_rx_streamer_recv': [vp, P(vp), sz, P(vp), d, ctypes.c_bool, P(sz)],
+        'uhd_rx_streamer_last_error': [vp, cp, sz],
+        'uhd_rx_metadata_make': [P(vp)], 'uhd_rx_metadata_free': [P(vp)],
+        'uhd_rx_metadata_error_code': [vp, P(i)],
+    }
+    for name, args in sig.items():
+        fn = getattr(L, name)
+        fn.argtypes = args
+        fn.restype = ctypes.c_int
+
+
+def _check(code: int, what: str, last=None) -> None:
+    if code:
+        buf = ctypes.create_string_buffer(1024)
+        try:
+            (last or (lambda b, n: _lib.uhd_get_last_error(b, n)))(buf, 1024)
+        except Exception:
+            pass
+        raise DeviceError(f"UHD {what} failed (error {code}): {buf.value.decode(errors='replace').strip()}")
+
+
+def find(args: str = '') -> list[dict]:
+    """Devices UHD can see (``uhd_find_devices``), as dicts of their address keys."""
+    L = load()
+    sv = ctypes.c_void_p()
+    _check(L.uhd_string_vector_make(ctypes.byref(sv)), 'string_vector_make')
+    try:
+        _check(L.uhd_usrp_find(args.encode(), ctypes.byref(sv)), 'find')
+        n = ctypes.c_size_t()
+        L.uhd_string_vector_size(sv, ctypes.byref(n))
+        out = []
+        buf = ctypes.create_string_buffer(1024)
+        for k in range(n.value):
+            L.uhd_string_vector_at(sv, k, buf, 1024)
+            out.append(dict(kv.split('=', 1) for kv in buf.value.decode().split(',') if '=' in kv))
+        return out
+    finally:
+        L.uhd_string_vector_free(ctypes.byref(sv))
+
+
+def info(args: str = '') -> dict:
+    """Library path, version and the devices found (no device is opened)."""
+    out = {'tools': {}, 'devices': []}
+    try:
+        load()
+    except DeviceError as e:
+        out['tools']['uhd'] = None
+        out['error'] = str(e)
+        return out
+    out['tools']['uhd'] = _lib_path
+    try:
+        for d in find(args):
+            out['devices'].append({'serial': d.get('serial'), 'product': d.get('product'), 'name': d.get('name'),
+                                   'type': d.get('type')})
+    except DeviceError as e:
+        out['error'] = str(e)
+    return out
+
+
+class Usrp:
+    """One opened USRP, RX channel 0. Use as a context manager."""
+
+    def __init__(self, args: str = '', antenna: str = DEFAULT_ANTENNA):
+        self.L = load()
+        self.h = ctypes.c_void_p()
+        _check(self.L.uhd_usrp_make(ctypes.byref(self.h), args.encode()), f"opening the device ({args or 'first found'})")
+        self.rx = ctypes.c_void_p()
+        self.md = ctypes.c_void_p()
+        _check(self.L.uhd_rx_streamer_make(ctypes.byref(self.rx)), 'rx_streamer_make')
+        _check(self.L.uhd_rx_metadata_make(ctypes.byref(self.md)), 'rx_metadata_make')
+        self.streaming = False
+        self.stream_ready = False
+        if antenna:
+            self._u(self.L.uhd_usrp_set_rx_antenna(self.h, antenna.encode(), 0), f'set antenna {antenna}')
+
+    def _u(self, code, what):
+        _check(code, what, lambda b, n: self.L.uhd_usrp_last_error(self.h, b, n))
+
+    def _r(self, code, what):
+        _check(code, what, lambda b, n: self.L.uhd_rx_streamer_last_error(self.rx, b, n))
+
+    def name(self) -> str:
+        buf = ctypes.create_string_buffer(256)
+        self.L.uhd_usrp_get_mboard_name(self.h, 0, buf, 256)
+        return buf.value.decode()
+
+    def set_rate(self, fs: float) -> float:
+        self._u(self.L.uhd_usrp_set_rx_rate(self.h, float(fs), 0), 'set rate')
+        got = ctypes.c_double()
+        self.L.uhd_usrp_get_rx_rate(self.h, 0, ctypes.byref(got))
+        return got.value
+
+    def set_bandwidth(self, bw: float) -> None:
+        self._u(self.L.uhd_usrp_set_rx_bandwidth(self.h, float(bw), 0), 'set bandwidth')
+
+    def set_gain(self, gain: float) -> float:
+        self.L.uhd_usrp_set_rx_agc(self.h, False, 0)
+        self._u(self.L.uhd_usrp_set_rx_gain(self.h, float(gain), 0, b''), 'set gain')
+        got = ctypes.c_double()
+        self.L.uhd_usrp_get_rx_gain(self.h, 0, b'', ctypes.byref(got))
+        return got.value
+
+    def tune(self, f: float) -> float:
+        """Tune RX to ``f`` (RF LO plus DSP correction, so the centre is exact). Returns the actual RF LO."""
+        req = _TuneRequest(float(f), _POLICY_AUTO, 0.0, _POLICY_AUTO, 0.0, b'')
+        res = _TuneResult()
+        self._u(self.L.uhd_usrp_set_rx_freq(self.h, ctypes.byref(req), 0, ctypes.byref(res)), f'tune {f/1e6:.4f} MHz')
+        return res.actual_rf_freq
+
+    def setup_stream(self, otw: str = 'sc16') -> int:
+        if not self.stream_ready:
+            ch = (ctypes.c_size_t * 1)(0)
+            sa = _StreamArgs(b'sc16', otw.encode(), b'', ch, 1)
+            self._u(self.L.uhd_usrp_get_rx_stream(self.h, ctypes.byref(sa), self.rx), 'get_rx_stream')
+            self.stream_ready = True
+        n = ctypes.c_size_t()
+        self.L.uhd_rx_streamer_max_num_samps(self.rx, ctypes.byref(n))
+        return n.value
+
+    def command(self, mode: int, n: int = 0) -> None:
+        cmd = _StreamCmd(mode, int(n), True, 0, 0.0)
+        self._r(self.L.uhd_rx_streamer_issue_stream_cmd(self.rx, ctypes.byref(cmd)), 'stream command')
+
+    def start(self) -> None:
+        self.setup_stream()
+        self.command(_STREAM_START)
+        self.streaming = True
+
+    def stop(self) -> None:
+        if self.streaming:
+            self.command(_STREAM_STOP)
+            self.streaming = False
+            buf = np.empty(2 * 65536, np.int16)            # drain what is still in flight
+            while self.recv(buf, timeout=0.1)[0]:
+                pass
+
+    def recv(self, buf: np.ndarray, timeout: float = 1.0, one_packet: bool = False) -> tuple[int, str]:
+        """Receive into an int16 array (interleaved I/Q). Returns (samples, metadata error name)."""
+        ptr = ctypes.c_void_p(buf.ctypes.data)
+        got = ctypes.c_size_t()
+        self._r(self.L.uhd_rx_streamer_recv(self.rx, ctypes.byref(ptr), len(buf) // 2, ctypes.byref(self.md),
+                                             float(timeout), bool(one_packet), ctypes.byref(got)), 'recv')
+        code = ctypes.c_int()
+        self.L.uhd_rx_metadata_error_code(self.md, ctypes.byref(code))
+        return got.value, _MD_ERRORS.get(code.value, hex(code.value))
+
+    def read(self, n: int, timeout: float = 1.0) -> tuple[np.ndarray, int]:
+        """Burst of exactly ``n`` samples (num_samps_and_done). Returns (int16 I/Q array, overflows)."""
+        self.setup_stream()
+        buf = np.empty(2 * n, np.int16)
+        self.command(_STREAM_NUM_DONE, n)
+        got, ovf = 0, 0
+        while got < n:
+            k, e = self.recv(buf[2 * got:], timeout)
+            got += k
+            if e == 'overflow':
+                ovf += 1
+            elif e not in ('none',) and k == 0:
+                raise DeviceError(f"UHD receive error: {e} after {got}/{n} samples")
+        return buf, ovf
+
+    def close(self) -> None:
+        try:
+            self.stop()
+        except DeviceError:
+            pass
+        for fn, h in (('uhd_rx_metadata_free', self.md), ('uhd_rx_streamer_free', self.rx), ('uhd_usrp_free', self.h)):
+            if h and h.value:
+                getattr(self.L, fn)(ctypes.byref(h))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def master_clock(fs: float, max_mcr: float = 61.44e6) -> float:
+    """AD9361 master clock for a sample rate: fs times the largest power of two that fits, so the
+    FPGA decimation is even (halfband filters on, no CIC rolloff) and the clock stays legal."""
+    k = int(np.floor(np.log2(max_mcr / fs))) if fs < max_mcr else 0
+    return fs * 2 ** max(k, 0)
+
+
+def open_rx(fc: float, fs: float, gain: float, args: str = '', antenna: str = DEFAULT_ANTENNA,
+            bw: float | None = None) -> Usrp:
+    if 'master_clock_rate' not in args:
+        args = ','.join(x for x in (args, f'master_clock_rate={master_clock(fs):.0f}') if x)
+    u = Usrp(args, antenna)
+    try:
+        u.actual_fs = u.set_rate(fs)
+        if abs(u.actual_fs - fs) > 1:
+            raise DeviceError(f"sample rate {fs/1e6:g} Msps not available (device gives {u.actual_fs/1e6:g} Msps)")
+        u.set_bandwidth(bw or fs * 0.8)
+        u.actual_gain = u.set_gain(gain)
+        u.tune(fc)
+        time.sleep(0.05)                       # LO and DC-offset tracking settle
+    except Exception:
+        u.close()
+        raise
+    return u
+
+
+def capture(path: str, fc: float, fs: float, seconds: float, gain: float = DEFAULT_GAIN, args: str = '',
+            antenna: str = DEFAULT_ANTENNA, bw: float | None = None, settle_s: float = 0.1) -> dict:
+    """Record ``seconds`` of cs16 IQ to ``path``. Overflows (lost samples) are counted, not fatal."""
+    n = int(seconds * fs)
+    with open_rx(fc, fs, gain, args, antenna, bw) as u:
+        spp = max(u.setup_stream(), 1)
+        buf = np.empty(2 * spp * 64, np.int16)
+        drop = int(settle_s * fs)
+        got, ovf = 0, 0
+        u.start()
+        t0 = time.time()
+        with open(path, 'wb') as fh:
+            while got < n:
+                k, e = u.recv(buf, timeout=1.0)
+                if e == 'overflow':
+                    ovf += 1
+                elif e != 'none' and k == 0:
+                    raise DeviceError(f"UHD receive error: {e} after {got}/{n} samples")
+                if drop:
+                    skip = min(drop, k)
+                    drop -= skip
+                    if skip == k:
+                        t0 = time.time()
+                        continue
+                    data = buf[2 * skip:2 * k]
+                else:
+                    data = buf[:2 * k]
+                take = min(len(data) // 2, n - got)
+                fh.write(data[:2 * take].tobytes())
+                got += take
+        u.stop()
+        name = u.name()
+        g = u.actual_gain
+    return {'path': path, 'fc': fc, 'fs': fs, 'samples': got, 'start_unix': t0, 'gain': g, 'overflows': ovf,
+            'device_name': name}
+
+
+class Stream:
+    """Continuous complex64 stream (sc16 scale) in fixed-size chunks; same use as ``hackrf.Stream``.
+
+    A receiver thread pulls packets so numpy work in the consumer does not cause overflows.
+    Overflows are logged as events and listed in ``gaps``; the stream continues.
+    """
+
+    def __init__(self, fc: float, fs: float, chunk: int, seconds: float | None = None, gain: float = DEFAULT_GAIN,
+                 args: str = '', antenna: str = DEFAULT_ANTENNA, bw: float | None = None, log=None):
+        self.fc, self.fs, self.chunk, self.seconds = fc, fs, chunk, seconds
+        self.gain, self.args, self.antenna, self.bw = gain, args, antenna, bw
+        self.log = log or (lambda **k: None)
+        self.gaps: list[float] = []
+        self.qmax = 0.0
+        self._stop = threading.Event()
+        self._thread = None
+        self._err = None
+
+    def _rx(self, u: Usrp, q: queue.Queue, pend: list):
+        spp = max(u.setup_stream(), 1)
+        try:
+            u.start()
+            while not self._stop.is_set():
+                buf = np.empty(2 * spp * 32, np.int16)
+                k, e = u.recv(buf, timeout=1.0)
+                if e == 'overflow':
+                    self.gaps.append(time.time())
+                    q.put(('ovf', None))
+                elif e != 'none' and k == 0:
+                    raise DeviceError(f"UHD receive error: {e}")
+                if k:
+                    pend[0] += k
+                    q.put(('data', buf[:2 * k]))
+        except Exception as ex:                 # surfaced in the consumer
+            self._err = ex
+        finally:
+            try:
+                u.stop()
+            except Exception:
+                pass
+            q.put(('end', None))
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(5)
+
+    def __iter__(self):
+        need = None if self.seconds is None else int(self.seconds * self.fs)
+        u = open_rx(self.fc, self.fs, self.gain, self.args, self.antenna, self.bw)
+        q: queue.Queue = queue.Queue()
+        pend = [0]
+        self._thread = threading.Thread(target=self._rx, args=(u, q, pend), daemon=True)
+        self._thread.start()
+        delivered = 0
+        parts: list = []
+        have = 0
+        try:
+            while need is None or delivered < need:
+                kind, data = q.get()
+                if kind == 'end':
+                    if self._err:
+                        raise self._err
+                    return
+                if kind == 'ovf':
+                    self.log(ev='overflow', samples=delivered)
+                    continue
+                pend[0] -= len(data) // 2
+                self.qmax = max(self.qmax, pend[0] / self.fs)
+                parts.append(data)
+                have += len(data) // 2
+                while have >= self.chunk:
+                    allb = np.concatenate(parts) if len(parts) > 1 else parts[0]
+                    x = allb[:2 * self.chunk].astype(np.float32).view(np.complex64)
+                    rest = allb[2 * self.chunk:]
+                    parts = [rest] if len(rest) else []
+                    have -= self.chunk
+                    yield delivered, x
+                    delivered += self.chunk
+                    if need is not None and delivered >= need:
+                        return
+        finally:
+            self.stop()
+            u.close()
+
+
+def sweep_plan(f_lo: float, f_hi: float, bin_hz: float, fs: float = SWEEP_RATE, dc_guard: float = 0.5e6,
+               edge: float = 0.40) -> dict:
+    """Tunings that cover [f_lo, f_hi] with one segment each on the upper side of the LO.
+
+    Returns dict(fs, nfft, j0, m, los): the segment of tuning ``lo`` is FFT bins j0 .. j0+m-1 counted
+    from the LO (bin width fs/nfft), i.e. lo + dc_guard .. lo + edge*fs. Segments abut exactly.
+    """
+    nfft = int(round(fs / bin_hz))
+    df = fs / nfft
+    j0 = int(np.ceil(dc_guard / df))
+    m = int(np.floor(edge * fs / df)) - j0
+    if m < 8:
+        raise ValueError('bin width too large for the sweep sample rate')
+    los = []
+    lo = f_lo - (j0 - 0.5) * df                  # first bin centre at f_lo + df/2
+    while lo + (j0 - 0.5) * df < f_hi:
+        los.append(lo)
+        lo += m * df
+    n_last = int(np.ceil((f_hi - (los[-1] + (j0 - 0.5) * df)) / df))      # last segment stops at f_hi
+    return {'fs': fs, 'nfft': nfft, 'df': df, 'j0': j0, 'm': m, 'los': los, 'm_last': max(1, min(m, n_last))}
+
+
+def sweep_lines(f_lo_mhz: float, f_hi_mhz: float, bin_hz: float = 100e3, gain: float = DEFAULT_GAIN, args: str = '',
+                antenna: str = DEFAULT_ANTENNA, fs: float = SWEEP_RATE, one_shot: bool = False, navg: int = 4):
+    """Yield (hz_low, bin_width, values_dB) rows like hackrf_sweep, one per tuning, sweep after sweep.
+
+    Each row is the average of ``navg`` consecutive FFTs (default 4, i.e. 0.64 ms at 40 Msps and
+    6.25 kHz bins). A single FFT of noise exceeds its mean by 8 dB in ~0.2 % of the bins; averaging
+    four makes that ~1e-7, so the duty counts of the sweep logger reflect signals, not noise
+    statistics, while bursts of a millisecond or more still register.
+    """
+    plan = sweep_plan(f_lo_mhz * 1e6, f_hi_mhz * 1e6, bin_hz, fs)
+    nfft, j0, m, df = plan['nfft'], plan['j0'], plan['m'], plan['df']
+    win = np.hanning(nfft).astype(np.float32)
+    norm = 10 * np.log10(float(np.sum(win) ** 2) * 32768.0 ** 2)
+    settle = max(nfft, int(fs * 200e-6))           # discard after each retune
+    single = len(plan['los']) == 1
+    u = open_rx(plan['los'][0], fs, gain, args, antenna, bw=fs * 0.9)
+    try:
+        u.setup_stream()
+        while True:
+            for k, lo in enumerate(plan['los']):
+                mk = plan['m_last'] if k == len(plan['los']) - 1 else m
+                if not single:
+                    u.tune(lo)
+                raw, _ = u.read((settle if not single else 0) + navg * nfft)
+                x = raw[-2 * navg * nfft:].astype(np.float32).view(np.complex64).reshape(navg, nfft)
+                X = np.fft.fft(x * win, axis=1)[:, j0:j0 + mk]
+                p = 10 * np.log10((np.abs(X) ** 2).mean(0) + 1e-20) - norm
+                yield lo + (j0 - 0.5) * df, df, p
+            if one_shot:
+                return
+    finally:
+        u.close()

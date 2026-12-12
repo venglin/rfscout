@@ -73,7 +73,8 @@ def read_meta(path: str) -> dict:
     g = m.get('global', {})
     cap = (m.get('captures') or [{}])[0]
     out = {'fs': g.get('core:sample_rate'), 'fc': cap.get('core:frequency'),
-           'fmt': SIGMF_FORMAT.get(g.get('core:datatype', ''), None), 'start': cap.get('core:datetime')}
+           'fmt': SIGMF_FORMAT.get(g.get('core:datatype', ''), None), 'start': cap.get('core:datetime'),
+           'hw': g.get('core:hw'), 'clock_grid_hz': g.get('rfscout:clock_grid_hz')}
     return {k: v for k, v in out.items() if v is not None}
 
 
@@ -94,6 +95,7 @@ class IQFile:
     fc: float = 0.0
     fmt: str = 'cs8'
     start: str | None = None
+    clock_grid: tuple = (2.5e6,)       # spacings of the receiver's clock harmonics (HackRF: 2.5 MHz)
     _mm: np.memmap = field(default=None, repr=False)
 
     def __post_init__(self):
@@ -142,7 +144,7 @@ class IQFile:
         if self.fmt == 'cu8':
             return float(np.mean((raw == 0) | (raw == 255)))
         if self.fmt == 'cs16':
-            return float(np.mean(np.abs(raw.astype(np.int32)) >= 32767))
+            return float(np.mean(np.abs(raw.astype(np.int32)) >= 32000))     # 12-bit ADCs scaled by 16 top out at 32752
         return 0.0
 
 
@@ -163,7 +165,9 @@ def open_iq(path: str, fs: float | None = None, fc: float | None = None, fmt: st
     if not fs:
         raise ValueError(f"{path}: sample rate unknown (no .sigmf-meta sidecar); pass --rate")
     fc = fc if fc is not None else m.get('fc', 0.0)
-    return IQFile(path, float(fs), float(fc), fmt, m.get('start'))
+    g = m.get('clock_grid_hz') or 2.5e6
+    grid = tuple(float(x) for x in (g if isinstance(g, list) else [g]))
+    return IQFile(path, float(fs), float(fc), fmt, m.get('start'), grid)
 
 
 def save_c64(path: str, z: np.ndarray, fs: float, fc: float, **extra) -> None:

@@ -8,8 +8,11 @@ frequency when the receiver is retuned, an internal artifact moves with the tuni
 Flags:
   dc_spike         at the tuned centre (LO leakage / DC offset)
   band_edge        in the outer part of the captured band (filter roll-off, aliasing)
-  clock_harmonic   narrow line on a multiple of 2.5 MHz (HackRF 10 MHz reference and its
-                   sub-multiples; appears *exactly* on the grid because tuning uses the same clock)
+  clock_harmonic   narrow line on the receiver's clock grid: a multiple of 2.5 MHz for the HackRF
+                   (10 MHz reference and its sub-multiples); for a USRP B2x0 a multiple of its
+                   40 MHz reference or of the master clock (from the recording's metadata);
+                   appears *exactly* on the grid
+                   because tuning uses the same clock
   iq_image         a much stronger signal sits at the mirror frequency 2*fc - f
   comb             one of >= 5 equally spaced narrow lines (switching power supplies, USB,
                    displays; drift together over time)
@@ -22,7 +25,14 @@ import numpy as np
 GRID_HZ = 2.5e6
 
 
-def flag_capture(dets: list, fc: float, fs: float, rbw: float, clip_fraction: float = 0.0) -> list[str]:
+def nearest_harmonic(f_hz: float, grid_hz) -> float:
+    """Nearest multiple of any clock in ``grid_hz`` (one spacing or a list of them)."""
+    grids = grid_hz if isinstance(grid_hz, (list, tuple)) else [grid_hz]
+    return min((round(f_hz / g) * g for g in grids if g), key=lambda h: abs(f_hz - h))
+
+
+def flag_capture(dets: list, fc: float, fs: float, rbw: float, clip_fraction: float = 0.0,
+                 grid_hz=GRID_HZ) -> list[str]:
     """Add flags to Detection objects in place; returns capture-level warnings."""
     warnings = []
     for d in dets:
@@ -31,7 +41,7 @@ def flag_capture(dets: list, fc: float, fs: float, rbw: float, clip_fraction: fl
             d.flags.append('dc_spike')
         if abs(off) > 0.42 * fs:
             d.flags.append('band_edge')
-        g = round(d.f_peak_hz / GRID_HZ) * GRID_HZ
+        g = nearest_harmonic(d.f_peak_hz, grid_hz)
         if abs(d.f_peak_hz - g) <= max(1.5 * rbw, 1.5e3) and d.bw_hz <= max(4 * rbw, 5e3) and d.duty > 0.8:
             d.flags.append(f'clock_harmonic:{g/1e6:.1f}MHz')
     for d in dets:
@@ -47,7 +57,7 @@ def flag_capture(dets: list, fc: float, fs: float, rbw: float, clip_fraction: fl
             if any(abs(d.f_peak_hz - f) < rbw for f in members):
                 d.flags.append(f'comb:{spacing/1e3:.2f}kHz')
     if clip_fraction > 1e-3:
-        warnings.append(f'overload: {clip_fraction*100:.2f}% of samples clipped - reduce LNA/VGA gain or disable the amp; '
+        warnings.append(f'overload: {clip_fraction*100:.2f}% of samples clipped - reduce the gain (HackRF: LNA/VGA, amp off); '
                         'expect intermodulation products and images')
     return warnings
 
@@ -97,9 +107,9 @@ def sweep_grid_spur(f_lo: float, f_hi: float, bin_hz: float, always_on: bool, gr
     return abs(c - round(c / grid) * grid) <= 2 * bin_hz
 
 
-def point_flags(f_hz: float, bw_hz: float) -> list[str]:
+def point_flags(f_hz: float, bw_hz: float, grid_hz=GRID_HZ) -> list[str]:
     """Flags that depend only on the frequency (for single-channel recordings)."""
-    g = round(f_hz / GRID_HZ) * GRID_HZ
+    g = nearest_harmonic(f_hz, grid_hz)
     if abs(f_hz - g) <= 1.5e3 and bw_hz <= 5e3:
         return [f'clock_harmonic:{g/1e6:.1f}MHz']
     return []
