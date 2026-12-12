@@ -1,5 +1,6 @@
 """Receiver layer and UHD backend logic that needs no hardware (and no UHD library)."""
 import io
+import itertools
 import json
 import os
 import tempfile
@@ -67,20 +68,67 @@ class TestUhdPlan(unittest.TestCase):
         self.assertEqual(uhd.master_clock(61.44e6), 61.44e6)
 
     def test_sweep_plan_covers_band_without_dc(self):
-        for fs in (30.72e6, 40e6, 20e6):
-            p = uhd.sweep_plan(144e6, 182e6, 6.25e3, fs)
-            centres = []
-            for k, lo in enumerate(p['los']):
-                m = p['m_last'] if k == len(p['los']) - 1 else p['m']
-                c = lo + (p['j0'] + np.arange(m)) * p['df']
-                self.assertGreaterEqual(c[0] - lo, 0.5e6)                 # DC residue stays outside
-                self.assertLessEqual(c[-1] - lo, 0.4 * fs)               # filter roll-off stays outside
-                centres.append(c)
-            c = np.concatenate(centres)
-            self.assertTrue(np.allclose(np.diff(c), p['df']))            # segments abut exactly
-            self.assertAlmostEqual(c[0], 144e6 + p['df'] / 2)
-            self.assertGreaterEqual(c[-1], 182e6 - p['df'])
-            self.assertLess(c[-1], 182e6 + p['df'])
+        for fs, (lo_f, hi_f), sides in itertools.product((30.72e6, 40e6, 20e6),
+                                                         ((144e6, 182e6), (433e6, 434e6), (100e6, 100.05e6)),
+                                                         (1, 2)):
+            p = uhd.sweep_plan(lo_f, hi_f, 6.25e3, fs, sides=sides)
+            n, df, jj = p['n'], p['df'], p['j0'] + np.arange(p['m'])
+            self.assertAlmostEqual(lo_f + n * df, hi_f, delta=df)
+            seen = np.zeros((2, n), int)
+            for L, lo in zip(p['bins'], p['los']):
+                self.assertAlmostEqual(lo, lo_f + (L + 0.5) * df)
+                for side, b in ((0, L + jj), (1, L - jj)):
+                    b = b[(b >= 0) & (b < n)]
+                    c = lo_f + (b + 0.5) * df
+                    self.assertTrue(np.all(np.abs(c - lo) >= 0.5e6))     # DC residue stays outside
+                    self.assertTrue(np.all(np.abs(c - lo) <= 0.4 * fs))  # filter roll-off stays outside
+                    seen[side, b] += 1
+            self.assertTrue(np.all(seen[0] == 1))                        # one LO below every bin
+            if sides == 2:
+                self.assertTrue(np.all(seen[1] == 1))                    # ... and one above it
+                self.assertLessEqual(len(p['bins']), int(np.ceil(n / p['m'])) + 2)
+
+    def test_two_sided_sweep_drops_image(self):
+        fs, df = 30.72e6, 6.25e3
+        p = uhd.sweep_plan(110e6, 150e6, df, fs)
+        self.assertEqual(p['n'], uhd.sweep_plan(110e6, 150e6, df, fs, sides=1)['n'])
+        f_sig = 125.0e6 + 3 * df
+
+        class FakeUsrp:
+            lo = None
+
+            def setup_stream(self):
+                pass
+
+            def tune(self, f):
+                self.lo = f
+
+            def read(self, n):
+                t = np.arange(n) / fs
+                off = f_sig - self.lo                                 # strong carrier + its -40 dB image
+                x = 3000 * np.exp(2j * np.pi * off * t) + 30 * np.exp(-2j * np.pi * off * t)
+                rng = np.random.default_rng(int(self.lo) % 1000)
+                x = x + rng.normal(0, 3, n) + 1j * rng.normal(0, 3, n)
+                iq = np.empty(2 * n, np.int16)
+                iq[0::2], iq[1::2] = np.round(x.real), np.round(x.imag)
+                return iq, 0
+
+            def close(self):
+                pass
+
+        for sides, image_seen in ((1, True), (2, False)):
+            fake = FakeUsrp()
+            with mock.patch.object(uhd, 'open_rx', lambda *a, **k: fake):
+                rows = list(uhd.sweep_lines(110, 150, df, one_shot=True, sides=sides))
+            f = np.concatenate([lo + (np.arange(len(v)) + 0.5) * bw for lo, bw, v in rows])
+            v = np.concatenate([r[2] for r in rows])
+            self.assertTrue(np.allclose(np.diff(f), p['df']))
+            self.assertEqual(len(f), p['n'])
+            floor = np.median(v)
+            self.assertGreater(v[np.argmin(np.abs(f - f_sig))] - floor, 40)
+            images = [2 * lo - f_sig for lo in uhd.sweep_plan(110e6, 150e6, df, fs, sides=sides)['los']]
+            peaks = [v[np.argmin(np.abs(f - fi))] - floor for fi in images if 110e6 < fi < 150e6]
+            self.assertEqual(any(pk > 10 for pk in peaks), image_seen)
 
     def test_info_without_library(self):
         with mock.patch.object(uhd, '_lib', None), mock.patch.object(uhd, '_candidates', return_value=[]):

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **UHD sweep image rejection.** `sweep log --device uhd` measures every frequency from both sides
+  of an LO (one LO below, one above) and keeps the lower value, so IQ images of strong signals
+  and baseband spurs no longer appear as emitters. Each tuning uses both sides of its spectrum,
+  so a sweep needs only one or two more tunings than before.
 - **Frequency correction.** `rfscout calibrate --device uhd` measures the reference error in ppm
   against a 1 PPS input (GPS module). Live commands take `--ppm X` (known value; HackRF too, except
   `sweep log`) or `--pps-cal [SECONDS]` (UHD: measure first, then correct). The radio is tuned to

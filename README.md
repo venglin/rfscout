@@ -71,9 +71,14 @@ Differences from the HackRF:
   clock instead of the HackRF's 2.5 MHz).
 * The master clock is picked so the FPGA decimation is even (8 Msps -> 32 MHz).
 * `sweep log` retunes the radio (no hackrf_sweep equivalent): 30.72 Msps per tuning, about
-  11.7 MHz used per tuning on the upper side of the LO, 4 FFTs averaged per row. Around 30
-  sweeps/s for 40 MHz with 6.25 kHz bins (hackrf_sweep: about 200), with a much quieter floor.
-  `--rate` changes the per-tuning sample rate.
+  11.7 MHz used on each side of the LO, 4 FFTs averaged per measurement. Every frequency is
+  measured once from an LO below it and once from an LO above it (a few ms apart), and the lower
+  value is kept: IQ images of strong signals (e.g. FM broadcast mirrored above 108 MHz) and
+  baseband spurs do not show up as emitters. Bursts shorter than the gap between the two
+  measurements are undercounted. Around 25 sweeps/s for 40 MHz with 6.25 kHz bins
+  (hackrf_sweep: about 200), with a much quieter floor. `--rate` changes the per-tuning sample rate.
+  This does not remove intermodulation from front-end overload (fixed in RF, e.g. FM broadcast
+  products above 108 MHz at high gain): lower `--gain` or use a band-stop filter for that.
 * Opening the device takes about 6 s (the FPGA image is loaded each time).
 
 **Frequency correction from GPS PPS.** A B2x0 with a 1 PPS signal on its PPS input (a GPS module,

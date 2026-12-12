@@ -10,10 +10,10 @@ Same interface as ``hackrf``: ``info``, ``capture``, ``Stream``, ``sweep_lines``
 * Samples are received as sc16 (12-bit ADC values scaled to 16 bits by UHD). ``capture`` writes
   them unchanged (cs16 files); ``Stream`` yields complex64 in the same scale.
 * One overall RX gain (B210: 0-76 dB) replaces the HackRF LNA/VGA/amp settings.
-* ``sweep_lines`` emulates hackrf_sweep: the band is covered by retuning, and each tuning
-  contributes one segment on the upper side of the LO (DC offset residue and the image of the
-  other side stay outside). Rows have the hackrf_sweep shape (low edge, bin width, dB values),
-  so the sweep logger works unchanged.
+* ``sweep_lines`` emulates hackrf_sweep: the band is covered by retuning, keeping the DC offset
+  residue out. Every bin is measured from an LO below it and from an LO above it, and the lower
+  value is kept, which removes IQ images of strong signals (see ``sweep_plan``). Rows have the
+  hackrf_sweep shape (low edge, bin width, dB values), so the sweep logger works unchanged.
 * Frequency correction: ``ppm`` (known reference error) or ``pps_cal`` (measure it first from
   a 1 PPS signal on the PPS input, e.g. a GPS module, for that many seconds). The radio is then
   tuned to f / (1 + ppm*1e-6), so the actual LO lands on f. All synthesised frequencies of a
@@ -545,56 +545,93 @@ class Stream:
 
 
 def sweep_plan(f_lo: float, f_hi: float, bin_hz: float, fs: float = SWEEP_RATE, dc_guard: float = 0.5e6,
-               edge: float = 0.40) -> dict:
-    """Tunings that cover [f_lo, f_hi] with one segment each on the upper side of the LO.
+               edge: float = 0.40, sides: int = 2) -> dict:
+    """Tunings that cover [f_lo, f_hi], each output bin seen from ``sides`` sides of an LO.
 
-    Returns dict(fs, nfft, j0, m, los): the segment of tuning ``lo`` is FFT bins j0 .. j0+m-1 counted
-    from the LO (bin width fs/nfft), i.e. lo + dc_guard .. lo + edge*fs. Segments abut exactly.
+    Output bin b (0 .. n-1) is centred at f_lo + (b + 0.5)*df. Each LO sits on a bin centre, given as
+    its bin index in ``bins`` (may be negative or >= n) and as a frequency in ``los``. A tuning
+    uses FFT bins j0 .. j0+m-1 away from the LO, i.e. dc_guard .. edge*fs: on the upper side only
+    (``sides=1``), or on both sides (``sides=2``). With LOs m bins apart, every output bin then has
+    exactly one LO below it and, for ``sides=2``, exactly one LO above it. The two measurements
+    have their IQ images on opposite sides (2*LO - f), so the smaller of the two is free of the
+    image of a strong signal unless both image frequencies are occupied.
     """
+    if sides not in (1, 2):
+        raise ValueError('sides must be 1 or 2')
     nfft = int(round(fs / bin_hz))
     df = fs / nfft
     j0 = int(np.ceil(dc_guard / df))
     m = int(np.floor(edge * fs / df)) - j0
     if m < 8:
         raise ValueError('bin width too large for the sweep sample rate')
-    los = []
-    lo = f_lo - (j0 - 0.5) * df                  # first bin centre at f_lo + df/2
-    while lo + (j0 - 0.5) * df < f_hi:
-        los.append(lo)
-        lo += m * df
-    n_last = int(np.ceil((f_hi - (los[-1] + (j0 - 0.5) * df)) / df))      # last segment stops at f_hi
-    return {'fs': fs, 'nfft': nfft, 'df': df, 'j0': j0, 'm': m, 'los': los, 'm_last': max(1, min(m, n_last))}
+    n = max(1, int(np.ceil((f_hi - f_lo) / df - 1e-9)))
+    if sides == 1:
+        bins = list(range(-j0, n - j0, m))
+    else:
+        bins = None
+        for first in range(-j0 - m + 1, -j0 + 1):       # bin 0 must lie on the upper side of the first LO
+            k = int(np.ceil((n - 1 + j0 - first) / m))  # ... and bin n-1 on the lower side of the last
+            if bins is None or k + 1 < len(bins):
+                bins = [first + i * m for i in range(k + 1)]
+    los = [f_lo + (L + 0.5) * df for L in bins]
+    return {'fs': fs, 'nfft': nfft, 'df': df, 'j0': j0, 'm': m, 'n': n, 'sides': sides,
+            'bins': bins, 'los': los}
 
 
 def sweep_lines(f_lo_mhz: float, f_hi_mhz: float, bin_hz: float = 100e3, gain: float = DEFAULT_GAIN, args: str = '',
                 antenna: str = DEFAULT_ANTENNA, fs: float = SWEEP_RATE, one_shot: bool = False, navg: int = 4,
-                ppm: float = 0.0, pps_cal: float = 0.0, cal: dict | None = None):
-    """Yield (hz_low, bin_width, values_dB) rows like hackrf_sweep, one per tuning, sweep after sweep.
+                ppm: float = 0.0, pps_cal: float = 0.0, cal: dict | None = None, sides: int = 2):
+    """Yield (hz_low, bin_width, values_dB) rows like hackrf_sweep, sweep after sweep.
 
-    Each row is the average of ``navg`` consecutive FFTs (default 4, i.e. 0.64 ms at 40 Msps and
-    6.25 kHz bins). A single FFT of noise exceeds its mean by 8 dB in ~0.2 % of the bins; averaging
-    four makes that ~1e-7, so the duty counts of the sweep logger reflect signals, not noise
-    statistics, while bursts of a millisecond or more still register.
+    Each measurement is the average of ``navg`` consecutive FFTs (default 4, i.e. 0.64 ms with
+    6.25 kHz bins). A single FFT of noise exceeds its mean by 8 dB in ~0.2 % of the
+    bins; averaging four makes that ~1e-7, so the duty counts of the sweep logger reflect signals,
+    not noise statistics, while bursts of a millisecond or more still register.
+
+    With ``sides=2`` (default) every bin is measured from an LO below it and from an LO above it,
+    one or two tunings (a few ms) apart, and the lower value is reported: this removes the IQ
+    images of strong signals (B210 image rejection is only ~40-50 dB, so e.g. FM broadcast
+    otherwise reappears mirrored above 108 MHz) and spurs fixed to a baseband offset. The rows of
+    a sweep are therefore yielded together once the sweep is complete, ``m`` bins per row.
+    ``sides=1`` uses the upper side only and yields each row as soon as it is measured.
     """
-    plan = sweep_plan(f_lo_mhz * 1e6, f_hi_mhz * 1e6, bin_hz, fs)
-    nfft, j0, m, df = plan['nfft'], plan['j0'], plan['m'], plan['df']
+    plan = sweep_plan(f_lo_mhz * 1e6, f_hi_mhz * 1e6, bin_hz, fs, sides=sides)
+    nfft, j0, m, df, n = plan['nfft'], plan['j0'], plan['m'], plan['df'], plan['n']
+    f0 = f_lo_mhz * 1e6
+    jj = np.arange(j0, j0 + m)
     win = np.hanning(nfft).astype(np.float32)
     norm = 10 * np.log10(float(np.sum(win) ** 2) * 32768.0 ** 2)
     settle = max(nfft, int(fs * 200e-6))           # discard after each retune
     single = len(plan['los']) == 1
     u = open_rx(plan['los'][0], fs, gain, args, antenna, fs * 0.9, ppm, pps_cal, cal)
+
+    def db(pw):
+        return 10 * np.log10(pw + 1e-20) - norm
+
     try:
         u.setup_stream()
         while True:
-            for k, lo in enumerate(plan['los']):
-                mk = plan['m_last'] if k == len(plan['los']) - 1 else m
+            acc = np.full((sides, n), np.inf, dtype=np.float64)
+            for L, lo in zip(plan['bins'], plan['los']):
                 if not single:
                     u.tune(lo)
                 raw, _ = u.read((settle if not single else 0) + navg * nfft)
                 x = raw[-2 * navg * nfft:].astype(np.float32).view(np.complex64).reshape(navg, nfft)
-                X = np.fft.fft(x * win, axis=1)[:, j0:j0 + mk]
-                p = 10 * np.log10((np.abs(X) ** 2).mean(0) + 1e-20) - norm
-                yield lo + (j0 - 0.5) * df, df, p
+                pw = (np.abs(np.fft.fft(x * win, axis=1)) ** 2).mean(0)
+                b = L + jj                                       # upper side of this LO
+                ok = (b >= 0) & (b < n)
+                if sides == 1:
+                    if ok.any():
+                        yield f0 + b[ok][0] * df, df, db(pw[jj[ok]])
+                    continue
+                acc[0, b[ok]] = pw[jj[ok]]
+                b = L - jj                                       # lower side: FFT bins -j
+                ok = (b >= 0) & (b < n)
+                acc[1, b[ok]] = pw[nfft - jj[ok]]
+            if sides == 2:
+                p = db(acc.min(0))
+                for s in range(0, n, m):
+                    yield f0 + s * df, df, p[s:s + m]
             if one_shot:
                 return
     finally:
