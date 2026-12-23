@@ -34,6 +34,33 @@ def identify_channel(z: np.ndarray, fs: float, max_seconds: float = 60.0) -> dic
     return {'classification': C, 'protocols': ids, 'protocol_search': P, 'features': F}
 
 
+def merge_lte(iq: IQFile, P: np.ndarray, f: np.ndarray, frame_s: float, usable: np.ndarray, dets: list,
+              skip_s: float = 0.0) -> list:
+    """Replace the fragments of each LTE / NR carrier by one detection.
+
+    Only blocks whose cyclic prefix confirms 15 kHz OFDM are merged; anything else is left alone.
+    """
+    for a, b in dsp.wide_blocks(P, f, usable):
+        lo, hi, fc = float(f[a]), float(f[b]), float((f[a] + f[b]) / 2)
+        z, ofs, _ = dsp.extract(iq, [(0, fc, channel_rate((hi - lo) / 2, iq.fs))], max_seconds=1.0, skip_s=skip_s)[0]
+        corr, ratio = features.lte_cp(z, ofs)
+        if not classify.is_lte({'lte_cp_corr': corr, 'lte_cp_ratio': ratio}):
+            continue
+        ref = float(np.percentile(P[:, usable].mean(0), 20))
+        lin = 10 ** (P[:, a:b + 1] / 10)
+        pw = 10 * np.log10(lin.mean(1))
+        act = pw > ref + 3
+        on = np.flatnonzero(act)
+        inside = [d for d in dets if lo <= d.f_hz <= hi]
+        dets = [d for d in dets if not lo <= d.f_hz <= hi]
+        dets.append(dsp.Detection(
+            f_hz=fc, f_peak_hz=float(f[a + int(np.argmax(lin.mean(0)))]), bw_hz=hi - lo,
+            snr_db=float(10 * np.log10(lin.mean()) - ref), snr_median_db=float(np.median(pw) - ref), duty=float(act.mean()),
+            first_s=skip_s + float(on[0] * frame_s) if len(on) else 0.0, last_s=skip_s + float(on[-1] * frame_s) if len(on) else 0.0,
+            n_bursts=int((np.diff(np.r_[0, act.astype(np.int8)]) == 1).sum()), found_by=f'wide_block ({len(inside)} fragments)'))
+    return sorted(dets, key=lambda d: d.f_hz)
+
+
 def scan(iq: IQFile, nfft: int | None = None, skip_s: float = 0.25, max_seconds: float | None = None,
          identify: bool = True, max_identify: int = 40, identify_seconds: float = 60.0,
          include_flagged: bool = False, min_snr: float = 0.0, f_range: tuple | None = None,
@@ -45,6 +72,8 @@ def scan(iq: IQFile, nfft: int | None = None, skip_s: float = 0.25, max_seconds:
     rbw = iq.fs / nfft
     usable = np.abs(f - iq.fc) <= 0.47 * iq.fs
     dets, floor = dsp.detect(P, f, frame_s, usable, t0=skip_s)
+    if identify:
+        dets = merge_lte(iq, P, f, frame_s, usable, dets, skip_s)
     dets = [d for d in dets if d.snr_db >= min_snr]
     clip = iq.clip_fraction()
     warnings = artifacts.flag_capture(dets, iq.fc, iq.fs, rbw, clip, iq.clock_grid)
@@ -76,7 +105,11 @@ def scan(iq: IQFile, nfft: int | None = None, skip_s: float = 0.25, max_seconds:
                         skip_s=skip_s)
         for i, s in todo:
             z, ofs, fabs = X[i]
-            r = identify_channel(z, ofs, identify_seconds)
+            try:
+                r = identify_channel(z, ofs, identify_seconds)
+            except Exception as e:                   # one odd signal must not lose the whole scan
+                warnings.append(f"{s['f_hz']/1e6:.4f} MHz: identification failed: {type(e).__name__}: {e}")
+                continue
             off = r['features'].get('center_offset_hz', 0.0)
             s['f_center_hz'] = round(fabs + off, 1)
             s['channel_fs_hz'] = round(ofs, 1)

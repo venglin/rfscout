@@ -34,7 +34,7 @@ layout, with a version suffix that changes only on incompatible changes. Units:
   "duty": 1.0,                          // share of frames above floor + 10 dB
   "first_s": 0.25, "last_s": 3.99, "n_bursts": 1,
   "found_by": "mean+median+maxhold",
-  "flags": [],                          // dc_spike, band_edge, clock_harmonic:<f>, iq_image_of:<f>, comb:<spacing>
+  "flags": [],                          // dc_spike, band_edge, clock_harmonic:<f>, iq_image_of:<f>, comb:<spacing>, alias_of:<f> (survey)
   "bands": ["ISM/SRD 433 MHz", "70 cm amateur"],
   "channel_fs_hz": 35200.0,
   "classification": {
@@ -86,6 +86,7 @@ Signals that were not analysed get `classification.label` set to `artifact?` (fl
 | `ook_pulses`, `ook_unit_us`, `ook_baud`, `ook_manchester_fraction`, `ook_pulses_per_burst` | OOK |
 | `period_ms`, `period_corr` | activity periodicity |
 | `ofdm_tu_us`, `ofdm_cp_corr`, `ofdm_cp_ratio` | OFDM |
+| `lte_cp_corr`, `lte_cp_ratio` | cyclic-prefix correlation at 66.7 µs (LTE / NR 15 kHz) and its ratio to the surrounding lags |
 | `empty`, `weak`, `weak_continuous` | analysis limits hit |
 
 ## `rfscout.identify/1` (`identify`)
@@ -101,7 +102,7 @@ Signals that were not analysed get `classification.label` set to `artifact?` (fl
 
 ## `rfscout.verify/1` (`verify`)
 
-`f_hz`, `width_hz`, `receiver`, `tunings[]` (`fc_hz`, `level_db`, `snr_db`, `maxhold_snr_db`, `peak_hz`),
+`f_hz`, `width_hz`, `receiver`, `tunings[]` (`fc_hz`, `fs_hz`, `level_db`, `snr_db`, `maxhold_snr_db`, `peak_hz`),
 `verdict` (text), optional `note`, and optional `gain_test` (`gain_step_db`, `lna_step_db` (same
 value, kept for compatibility), `level_change_db`,
 `floor_change_db`, `db_per_db`, `verdict`).

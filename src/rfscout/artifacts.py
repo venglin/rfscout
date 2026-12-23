@@ -16,6 +16,10 @@ Flags:
   iq_image         a much stronger signal sits at the mirror frequency 2*fc - f
   comb             one of >= 5 equally spaced narrow lines (switching power supplies, USB,
                    displays; drift together over time)
+  alias_of         a much stronger signal of similar width sits exactly one sample rate away: it
+                   folds into the band because the analogue filter is not steep enough. One
+                   recording cannot show this, so ``survey`` compares its tiles and
+                   ``sweep analyze`` its emitters (hackrf_sweep samples at 20 Msps)
   overload         ADC clipping: intermodulation and many images expected
 """
 from __future__ import annotations
@@ -97,6 +101,22 @@ def find_combs(freqs: list[float], rbw: float, min_lines: int = 5) -> list[tuple
         if not any(set(np.round(m, -2)) <= set(np.round(o[1], -2)) for o in out):
             out.append((s, m))
     return out[:5]
+
+
+def alias_source(lo: float, hi: float, level_db: float, others, fs: float, tol: float, margin_db: float,
+                 max_ratio: float = 4.0) -> float | None:
+    """Centre of the signal that lo..hi may be an alias of, or None.
+
+    ``others``: (lo, hi, level_db) of the other signals. The source is one sample rate away, at
+    least ``margin_db`` stronger, covers the shifted interval and is at most ``max_ratio`` times as wide.
+    """
+    best = None
+    for a, b, lev in others:
+        if lev < level_db + margin_db or (b - a) > max_ratio * (hi - lo):
+            continue
+        if any(a - tol <= lo + s and hi + s <= b + tol for s in (fs, -fs)) and (best is None or lev > best[0]):
+            best = (lev, (a + b) / 2)
+    return best[1] if best else None
 
 
 def sweep_grid_spur(f_lo: float, f_hi: float, bin_hz: float, always_on: bool, grid: float = GRID_HZ) -> bool:

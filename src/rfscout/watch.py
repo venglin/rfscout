@@ -24,6 +24,7 @@ from scipy import signal
 from . import iq, scan
 from .radio import Radio
 from .dsp import Channelizer
+from .hackrf import keep_awake
 
 
 def at_time(hhmm: str, after: dt.datetime) -> dt.datetime:
@@ -199,6 +200,10 @@ def run_window(out: str, fc: float, start: str | None, end: str | None, seconds:
     if not seconds:
         raise ValueError('give --end or --seconds')
     w.log(ev='wait', start=str(t0), seconds=round(seconds))
-    while dt.datetime.now() < t0:
-        time.sleep(min(30, max(1, (t0 - dt.datetime.now()).total_seconds())))
-    return w.run(seconds, **run_kw)
+    keep_awake(True)                                 # also while waiting for the start time
+    try:
+        while dt.datetime.now() < t0:
+            time.sleep(min(30, max(1, (t0 - dt.datetime.now()).total_seconds())))
+        return w.run(seconds, **run_kw)
+    finally:
+        keep_awake(False)

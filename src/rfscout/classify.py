@@ -30,6 +30,13 @@ PROTO = {
 }
 
 
+LTE_BW = [(1.08e6, 1.4), (2.7e6, 3), (4.5e6, 5), (9e6, 10), (13.5e6, 15), (18e6, 20)]   # occupied Hz, channel MHz
+
+
+def is_lte(F: dict) -> bool:
+    return F.get('lte_cp_ratio', 0) > 5 and F.get('lte_cp_corr', 0) > 0.015
+
+
 def _fsk_candidates(levels: int, rate: float | None, dev: float, bw: float) -> list[str]:
     c = []
     r = rate or 0
@@ -78,6 +85,11 @@ def classify(F: dict, P: dict | None = None, ids: list | None = None) -> dict:
         if F.get('pilot19k_snr', 0) > 20 and bw < 300e3:
             return {'label': 'wfm_broadcast', 'confidence': 0.9, 'summary': 'broadcast FM (19 kHz stereo pilot)',
                     'evidence': ev + [f"pilot x{F['pilot19k_snr']:.0f}"]}
+        if is_lte(F):
+            occ, ch = min(LTE_BW, key=lambda b: abs(b[0] - bw) / b[0])
+            fit = f", occupied width fits a {ch:g} MHz LTE channel" if abs(occ - bw) / occ < 0.12 else ''
+            return {'label': 'ofdm', 'confidence': 0.85, 'summary': f"OFDM, Tu 66.7 us -> LTE / 5G NR 15 kHz SCS{fit}",
+                    'evidence': ev + [f"cyclic-prefix correlation {F['lte_cp_corr']:.3f} (x{F['lte_cp_ratio']:.0f}) at 66.7 us"]}
         if tu and ratio > 4:
             near = min(OFDM_TU, key=lambda t: abs(t[0] - tu) / t[0])
             name = near[1] if abs(near[0] - tu) / near[0] < 0.03 else 'unknown OFDM numerology'

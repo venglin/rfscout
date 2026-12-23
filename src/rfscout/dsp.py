@@ -147,6 +147,28 @@ def detect(P_db: np.ndarray, f: np.ndarray, frame_s: float, usable: np.ndarray |
     return dets, floor
 
 
+def wide_blocks(P_db: np.ndarray, f: np.ndarray, usable: np.ndarray, min_width: float = 0.9e6,
+                thr: float = 5.0) -> list[tuple[int, int]]:
+    """Bin ranges (first, last) of raised blocks at least ``min_width`` wide.
+
+    ``detect`` measures against a running median about 400 kHz wide, which follows the top of a
+    wider signal and cuts it into fragments. Here the reference is one level for the whole band.
+    """
+    df = f[1] - f[0]
+    lin = (10 ** (P_db / 10)).mean(0)
+    k = max(3, int(200e3 / df)) | 1                  # bridges the gaps between the subcarriers of an idle LTE cell
+    S = 10 * np.log10(np.convolve(lin, np.ones(k) / k, 'same') + 1e-12)
+    ref = np.percentile(10 * np.log10(lin[usable] + 1e-12), 20)
+    up = usable & (S > ref + thr)
+    d = np.diff(np.r_[0, up.astype(np.int8), 0])
+    out = []
+    for a, b in zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)):
+        hot = a + np.flatnonzero(10 * np.log10(lin[a:b] + 1e-12) > max(ref + thr, S[a:b].max() - 10))   # undo the smearing
+        if len(hot) and (hot[-1] - hot[0] + 1) * df >= min_width:
+            out.append((int(hot[0]), int(hot[-1])))
+    return out
+
+
 # ----------------------------------------------------------------------------- channelizer
 
 def _smooth_size(fs: float) -> int:

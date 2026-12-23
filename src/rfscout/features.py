@@ -90,8 +90,9 @@ def transition_line(d: np.ndarray, fs: float, smooth: int, fmin: float, fmax: fl
         f1, coh, alts = best_rate(d, fs, f0, fmin)
         transition_line.last = (coh, alts)
         if f1 != f0:
-            sel = (ft > f1 * 0.99) & (ft < f1 * 1.01)
-            loc = (ft > f1 * 0.7) & (ft < f1 * 1.3)
+            df = ft[1]                               # short input: 1 % of a low rate is less than one bin
+            sel = np.abs(ft - f1) <= max(f1 * 0.01, df)
+            loc = np.abs(ft - f1) <= max(f1 * 0.3, 3 * df)
             return f1, float(T[sel].max() / (np.median(T[loc]) + 1e-20))
     return f0, r0
 
@@ -185,6 +186,32 @@ def audio_fsk_features(d: np.ndarray, fs: float, fa: float = 24000.0) -> dict:
         out.update(audio_fsk_tones_hz=[round(f1), round(f2)], audio_fsk_tone_share=round(float(near), 3),
                    audio_fsk_baud=round(bl, 1), audio_fsk_baud_snr=round(bsnr, 1))
     return out
+
+
+LTE_TU_S = 1 / 15e3
+
+
+def lte_cp(z: np.ndarray, fs: float) -> tuple[float, float]:
+    """Cyclic-prefix test at the LTE / NR 15 kHz useful symbol time (66.67 us).
+
+    A lightly loaded LTE cell sends mostly reference symbols, whose regular subcarrier spacing
+    gives autocorrelation peaks at fractions of Tu that can exceed the cyclic-prefix peak. A
+    search for the highest peak then finds the wrong numerology, so this looks at the one known
+    lag. Returns (correlation at Tu, its ratio to the median of the surrounding lags).
+    """
+    lag = LTE_TU_S * fs
+    if len(z) < 100 * lag or lag < 40:
+        return 0.0, 0.0
+    lags = np.arange(int(lag * 0.86), int(lag * 1.14) + 2)      # stay clear of the peaks at 5/6 and 7/6 Tu
+    nfft = 1 << int(np.ceil(np.log2(len(z) + lags[-1] + 1)))
+    R = np.abs(np.fft.ifft(np.abs(np.fft.fft(z, nfft)) ** 2))
+    r = R[lags] / (R[0] + 1e-20)
+    near = np.abs(lags - lag) <= 1.0
+    away = np.abs(lags - lag) > 0.05 * lag
+    peak = float(r[near].max())
+    if peak < r[away].max() * 1.2:              # not a peak of its own: a comb or a slow decay
+        return round(peak, 4), 0.0
+    return round(peak, 4), round(peak / (float(np.median(r[away])) + 1e-12), 1)
 
 
 def analyze(z: np.ndarray, fs: float, max_seconds: float = 60.0) -> dict:
@@ -385,6 +412,8 @@ def analyze(z: np.ndarray, fs: float, max_seconds: float = 60.0) -> dict:
             F['period_ms'] = round(float(lag[s_][j]), 2)
             F['period_corr'] = round(float(ac[s_][j]), 3)
     # --- OFDM cyclic prefix (wideband only)
+    if occ_on['bw_hz'] > 600e3:
+        F['lte_cp_corr'], F['lte_cp_ratio'] = lte_cp(z[:int(fs)], fs)
     if occ_on['bw_hz'] > 150e3:
         sg = seg[:int(min(len(seg), fs * 0.2))]
         nfft = 1 << int(np.ceil(np.log2(2 * len(sg))))

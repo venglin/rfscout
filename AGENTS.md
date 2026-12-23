@@ -107,6 +107,7 @@ Each closed channel is identified automatically; look for `ev: "identify"` in `l
   | `band_edge` | outer 8 % of the capture | recapture with the signal nearer the centre |
   | `clock_harmonic:<f>` | on the receiver's clock grid (HackRF: 2.5 MHz; USRP: 40 MHz and master clock), narrow, steady | almost always the receiver itself |
   | `iq_image_of:<f>` | mirror of a much stronger signal | ignore unless `verify` says otherwise |
+  | `alias_of:<f>` | fits a much stronger signal exactly one sample rate away (`survey`, `sweep analyze`) | ignore unless `verify` says it is real |
   | `comb:<spacing>` | one of ≥ 5 equally spaced lines | local interference (power supplies, USB, displays) |
   | `sweep_grid` (sweep analysis) | on the hackrf_sweep tuning grid | artifact unless seen in IQ |
 

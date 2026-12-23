@@ -26,6 +26,14 @@ class TestArtifacts(unittest.TestCase):
         self.assertAlmostEqual(combs[0][0], 355.8e3, delta=1e3)
         self.assertGreaterEqual(len(combs[0][1]), 8)
 
+    def test_alias_source(self):
+        lte = (500.15e6, 501.25e6, 40)
+        a = artifacts.alias_source(508.2e6, 509.1e6, 15, [lte], 8e6, 4e3, 10)
+        self.assertAlmostEqual(a, 500.7e6, delta=1)
+        self.assertIsNone(artifacts.alias_source(508.2e6, 509.1e6, 35, [lte], 8e6, 4e3, 10))     # not much weaker
+        self.assertIsNone(artifacts.alias_source(508.2e6, 509.1e6, 15, [lte], 10e6, 4e3, 10))    # other sample rate
+        self.assertIsNone(artifacts.alias_source(508.60e6, 508.61e6, 15, [lte], 8e6, 4e3, 10))   # far narrower
+
     def test_overload_warning(self):
         self.assertTrue(artifacts.flag_capture([], 100e6, 8e6, 2e3, clip_fraction=0.01))
 

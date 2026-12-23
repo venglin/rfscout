@@ -28,6 +28,7 @@ from . import artifacts, bands
 from .radio import Radio
 
 THR_DB = 8.0
+HACKRF_SWEEP_FS = 20e6           # fixed in hackrf_sweep; strong signals alias by this much
 SCHEMA = 'rfscout.sweep/1'
 
 
@@ -222,6 +223,12 @@ def analyze(run: str, out: str | None = None, band_list: list | None = None, dmi
         e['bands'] = bands.names(e['f_hz'])
         e['_act'] = act
         EM.append(e)
+    if hackrf_grid:
+        spans = [(e['f_lo_hz'], e['f_hi_hz'], e['peak_db_over_floor']) for e in EM]
+        for e in EM:
+            src = artifacts.alias_source(e['f_lo_hz'], e['f_hi_hz'], e['peak_db_over_floor'], spans, HACKRF_SWEEP_FS, bw, 15.0)
+            if src:
+                e['flags'].append(f'alias_of:{src/1e6:.4f}MHz')
     EM.sort(key=lambda e: -e['duty_mean'] * max(e['width_hz'], 1))
     res = {'schema': SCHEMA, 'run': run, 'intervals': int(NT), 'hours': round(float(rows[-1, 0] / 3600), 3),
            'bins': int(len(cols)), 'bin_hz': bw, 'emitters': [{k: v for k, v in e.items() if not k.startswith('_')} for e in EM]}

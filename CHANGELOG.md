@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **LTE carriers are reported as one signal.** `scan` and `survey` used to cut a carrier wider than
+  about 400 kHz into dozens of false OOK/FSK signals. A wide block is now merged when its cyclic
+  prefix confirms 15 kHz OFDM, and the summary names the LTE channel width that fits. Not done
+  with `--no-identify`.
+- **Aliases of strong signals.** `survey` and `sweep analyze` (HackRF) flag `alias_of:<f>` when a much
+  stronger signal of similar width sits exactly one sample rate away. `verify` now uses a 1.25x
+  higher sample rate for its second tuning; before, an alias passed the retune test as real.
+- **`scan` and `survey` no longer stop on one odd signal.** A short signal with a low symbol rate could
+  raise "zero-size array" and lose the whole result. That case is fixed, and any other failure
+  on a single signal is now a warning in the result.
+- **macOS stays awake** during `watch` (also while it waits for `--start`) and `sweep log`, through
+  `caffeinate`. Before, only Windows was kept awake.
 - **UHD sweep image rejection.** `sweep log --device uhd` measures every frequency from both sides
   of an LO (one LO below, one above) and keeps the lower value, so IQ images of strong signals
   and baseband spurs no longer appear as emitters. Each tuning uses both sides of its spectrum,

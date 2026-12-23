@@ -10,7 +10,7 @@ Lessons built in:
 * The stdout pipe must be drained by a dedicated thread, otherwise the device drops samples
   while numpy work runs.
 * hackrf_transfer occasionally exits early (USB hiccup); long runs restart it and log the gap.
-* Long unattended runs must keep Windows from idle-sleeping (``keep_awake``).
+* Long unattended runs must keep Windows and macOS from idle-sleeping (``keep_awake``).
 """
 from __future__ import annotations
 
@@ -87,8 +87,31 @@ def info() -> dict:
     return out
 
 
+_caffeinate: subprocess.Popen | None = None
+
+
+def _keep_awake_macos(on: bool) -> None:
+    global _caffeinate
+    running = _caffeinate is not None and _caffeinate.poll() is None
+    if on and not running:
+        try:                                   # -w: caffeinate ends with this process, even if it is killed
+            _caffeinate = subprocess.Popen(['/usr/bin/caffeinate', '-i', '-w', str(os.getpid())], stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            _caffeinate = None
+    elif not on:
+        if running:
+            _caffeinate.terminate()
+            _caffeinate.wait()
+        _caffeinate = None
+
+
 def keep_awake(on: bool = True) -> None:
-    """Ask Windows not to idle-sleep while a long recording runs (no-op elsewhere)."""
+    """Ask Windows or macOS not to idle-sleep while a long recording runs (no-op elsewhere).
+    Closing a laptop lid still puts it to sleep."""
+    if sys.platform == 'darwin':
+        _keep_awake_macos(on)
+        return
     if sys.platform != 'win32':
         return
     try:
