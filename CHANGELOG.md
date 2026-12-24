@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Weak short transmissions.** `scan` and `survey` now search every sample for narrow bursts of about
+  0.05-2 s that are too weak for single spectra (e.g. a 433 MHz sensor that sends 0.5 s once a
+  minute). Such signals carry `burst_times_s` and, when regular, `period_s`. Use recordings of a
+  few minutes: `survey --seconds 180`. `scan --no-weak-bursts` turns the search off.
+- **Low level warning** when the samples of an 8-bit recording stay below 1 ADC step rms. Measured
+  on a steady carrier with a HackRF: 1.5 dB of SNR lost at 0.94 steps, 7 dB at 0.74.
 - **LTE carriers are reported as one signal.** `scan` and `survey` used to cut a carrier wider than
   about 400 kHz into dozens of false OOK/FSK signals. A wide block is now merged when its cyclic
   prefix confirms 15 kHz OFDM, and the summary names the LTE channel width that fits. Not done

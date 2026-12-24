@@ -25,6 +25,9 @@ def channel_rate(bw: float, fs: float) -> float:
 MAX_SAMPLES = 6_000_000        # per-signal analysis budget (wideband signals need far fewer seconds)
 
 
+MAX_WEAK = 12                  # weak bursts to identify per recording
+
+
 def identify_channel(z: np.ndarray, fs: float, max_seconds: float = 60.0) -> dict:
     max_seconds = min(max_seconds, MAX_SAMPLES / fs)
     F = features.analyze(z, fs, max_seconds)
@@ -64,7 +67,7 @@ def merge_lte(iq: IQFile, P: np.ndarray, f: np.ndarray, frame_s: float, usable: 
 def scan(iq: IQFile, nfft: int | None = None, skip_s: float = 0.25, max_seconds: float | None = None,
          identify: bool = True, max_identify: int = 40, identify_seconds: float = 60.0,
          include_flagged: bool = False, min_snr: float = 0.0, f_range: tuple | None = None,
-         progress=None, keep_spectrum: bool = False) -> dict:
+         progress=None, keep_spectrum: bool = False, weak_bursts: bool = True) -> dict:
     """Full analysis of one recording. Set ``identify=False`` for detection only."""
     t_start = time.time()
     nfft = nfft or default_nfft(iq.fs)
@@ -74,11 +77,18 @@ def scan(iq: IQFile, nfft: int | None = None, skip_s: float = 0.25, max_seconds:
     dets, floor = dsp.detect(P, f, frame_s, usable, t0=skip_s)
     if identify:
         dets = merge_lte(iq, P, f, frame_s, usable, dets, skip_s)
-    dets = [d for d in dets if d.snr_db >= min_snr]
+    if weak_bursts:
+        busy = [(d.f_hz - d.bw_hz / 2, d.f_hz + d.bw_hz / 2) for d in dets]
+        dets = sorted(dets + dsp.weak_bursts(iq, nfft, skip_s, max_seconds, busy), key=lambda d: d.f_hz)
+    # weak bursts are significant by averaging although their SNR in one bin is often below 0 dB
+    dets = [d for d in dets if d.snr_db >= min_snr or (min_snr <= 0 and d.burst_times_s)]
     clip = iq.clip_fraction()
     warnings = artifacts.flag_capture(dets, iq.fc, iq.fs, rbw, clip, iq.clock_grid)
     if f_range:                       # flag on the whole band (images, combs), report the range only
         dets = [d for d in dets if f_range[0] <= d.f_hz < f_range[1]]
+    low = artifacts.level_warning(iq.level_rms())
+    if low:
+        warnings.append(low)
     if iq.fs >= 1e6 and 0.0 < (iq.duration - skip_s) < 1.0:
         warnings.append('short recording: duty cycles and burst statistics are unreliable below ~1 s')
     out = {
@@ -92,9 +102,11 @@ def scan(iq: IQFile, nfft: int | None = None, skip_s: float = 0.25, max_seconds:
         e = d.as_dict()
         e['bands'] = bands.names(d.f_hz)
         sig.append(e)
-    todo = []
+    todo, weak = [], []
     if identify and sig:
         todo = [(i, s) for i, s in enumerate(sig) if include_flagged or not _hard_flag(s['flags'])]
+        weak = [(i, s) for i, s in todo if 'burst_times_s' in s]
+        todo = [t for t in todo if 'burst_times_s' not in t[1]]
         todo = sorted(todo, key=lambda t: -t[1]['snr_db'])[:max_identify]
         chans = [(i, s['f_hz'], channel_rate(max(s['bw_hz'], 2 * rbw), iq.fs)) for i, s in todo]
     if todo:
@@ -114,6 +126,24 @@ def scan(iq: IQFile, nfft: int | None = None, skip_s: float = 0.25, max_seconds:
             s['f_center_hz'] = round(fabs + off, 1)
             s['channel_fs_hz'] = round(ofs, 1)
             s.update(r)
+    for i, s in sorted(weak, key=lambda t: -t[1]['snr_db'])[:MAX_WEAK]:       # analyse the best burst only
+        t0, dur = dets[i].best
+        rate = channel_rate(max(s['bw_hz'], 2 * rbw), iq.fs)
+        z, ofs, _ = dsp.extract(iq, [(0, s['f_hz'], rate)], max_seconds=dur + 0.8, skip_s=max(0.0, t0 - 0.4))[0]
+        try:
+            s.update(identify_channel(z, ofs, identify_seconds))
+        except Exception as e:
+            warnings.append(f"{s['f_hz']/1e6:.4f} MHz: identification failed: {type(e).__name__}: {e}")
+            continue
+        s['channel_fs_hz'] = round(ofs, 1)
+        c = s['classification']
+        every = f", every {s['period_s']:g} s" if s['period_s'] else ''
+        what = f"weak short bursts ({s['n_bursts']}x{every})"
+        if s['protocols']:
+            c['summary'] = f"{what}; {c['summary']}"
+        else:                                         # this weak, the rules for modulation are not reliable
+            s['classification'] = {'label': 'unknown', 'confidence': 0.3, 'summary': f'{what}; too weak to tell the modulation',
+                                   'evidence': c['evidence'] + [f"found by averaging: {s['found_by']}", f"unreliable guess: {c['summary']}"]}
     for s in sig:
         if 'classification' not in s:
             s['classification'] = {'label': 'artifact?' if _hard_flag(s['flags']) else 'not_identified',

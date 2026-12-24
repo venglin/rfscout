@@ -19,6 +19,13 @@ class TestArtifacts(unittest.TestCase):
         self.assertFalse(any(f.startswith('iq_image_of') for f in ds[2].flags))
         self.assertIn('band_edge', ds[4].flags)
 
+    def test_burst_is_no_image_of_a_carrier(self):
+        fc = 500e6
+        ds = [det(fc + 1.5e6, snr=30), det(fc - 1.5e6, snr=-3, duty=0.01)]
+        ds[1].burst_times_s = [1.0, 7.0]
+        artifacts.flag_capture(ds, fc, 8e6, 2e3)
+        self.assertEqual(ds[1].flags, [])
+
     def test_comb(self):
         freqs = [100e6 + k * 355.8e3 for k in range(8)] + [100.123e6]
         combs = artifacts.find_combs(freqs, 2e3)

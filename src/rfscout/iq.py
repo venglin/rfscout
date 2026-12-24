@@ -148,6 +148,16 @@ class IQFile:
         return 0.0
 
 
+    def level_rms(self, n: int = 4_000_000) -> float | None:
+        """RMS of the samples in ADC steps without the DC offset (8-bit formats, else None)."""
+        if self.fmt not in ('cs8', 'cu8') or self.n_samples == 0:
+            return None
+        a = 2 * max(0, (self.n_samples - n) // 2)          # middle of the file: no start-up transient
+        raw = np.asarray(self._mm[a:a + 2 * n]).astype(np.float32)
+        raw = raw[:len(raw) // 2 * 2]
+        return float(np.sqrt((raw[0::2].var() + raw[1::2].var()) / 2))
+
+
 def to_complex(raw: np.ndarray, fmt: str) -> np.ndarray:
     """Convert interleaved raw samples to complex64 (integer formats keep their native scale)."""
     if fmt == 'cf32':

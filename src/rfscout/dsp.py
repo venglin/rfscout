@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import scipy.fft as sfft
-from scipy import signal
+from scipy import ndimage, signal
 
 
 # ----------------------------------------------------------------------------- spectra
@@ -64,9 +64,12 @@ class Detection:
     n_bursts: int = 0
     found_by: str = ''
     flags: list = field(default_factory=list)
+    burst_times_s: list = field(default_factory=list)   # start of each burst (weak-burst search only)
+    period_s: float | None = None                       # repetition period, if the bursts are regular
 
     def as_dict(self):
         d = dict(self.__dict__)
+        d.pop('best', None)
         for k in ('f_hz', 'f_peak_hz', 'bw_hz'):
             d[k] = round(d[k], 1)
         for k in ('snr_db', 'snr_median_db'):
@@ -74,6 +77,8 @@ class Detection:
         d['duty'] = round(d['duty'], 4)
         d['first_s'] = round(d['first_s'], 3)
         d['last_s'] = round(d['last_s'], 3)
+        if not self.burst_times_s:                      # only for signals from the weak-burst search
+            del d['burst_times_s'], d['period_s']
         return d
 
 
@@ -166,6 +171,99 @@ def wide_blocks(P_db: np.ndarray, f: np.ndarray, usable: np.ndarray, min_width: 
         hot = a + np.flatnonzero(10 * np.log10(lin[a:b] + 1e-12) > max(ref + thr, S[a:b].max() - 10))   # undo the smearing
         if len(hot) and (hot[-1] - hot[0] + 1) * df >= min_width:
             out.append((int(hot[0]), int(hot[-1])))
+    return out
+
+
+def repetition_period(t: list[float], tol: float = 0.3) -> float | None:
+    """Period of start times ``t`` (>= 3) when every interval is a multiple of the shortest one."""
+    d = np.diff(np.sort(np.asarray(t, float)))
+    if len(d) < 2 or d.min() < 2.0:
+        return None
+    k = np.round(d / d.min())
+    p = float(d.sum() / k.sum())
+    return round(p, 2) if np.all(np.abs(d - k * p) < tol) else None
+
+
+def weak_bursts(iq, nfft: int, skip_s: float = 0.0, max_seconds: float | None = None, busy: list | None = None,
+                block_s: float = 0.05, nsigma: float = 8.0) -> list[Detection]:
+    """Find narrow transmissions of about 0.05-2 s that are too weak for single frames and too short
+    for the average of the whole recording (e.g. a distant 433 MHz sensor: 0.5 s once a minute).
+
+    Every sample is used. Spectra are averaged over ``block_s``, divided by the median over time of
+    each bin (removes steady lines) and by the local median over frequency (removes level changes
+    and broad interference), then compared with the measured scatter in windows of 0.1 and 0.4 s.
+    ``busy``: (lo, hi) ranges already explained by other detections. One Detection per frequency.
+    """
+    n0 = int(skip_s * iq.fs)
+    n1 = iq.n_samples if max_seconds is None else min(iq.n_samples, n0 + int(max_seconds * iq.fs))
+    k = max(4, int(round(max(block_s, (n1 - n0) / iq.fs / 12000) * iq.fs / nfft)))      # memory bound for long files
+    nb = (n1 - n0) // (k * nfft)
+    dt = k * nfft / iq.fs
+    if nb * dt < 3.0 or nb < 30:
+        return []
+    f = iq.fc + sfft.fftshift(sfft.fftfreq(nfft, 1 / iq.fs))
+    df = f[1] - f[0]
+    use = (np.abs(f - iq.fc) <= 0.45 * iq.fs) & (np.abs(f - iq.fc) > max(15e3, 5 * df))
+    lo, hi = np.flatnonzero(use)[[0, -1]]
+    use = use[lo:hi + 1]
+    f = f[lo:hi + 1]
+    w = np.hanning(nfft).astype(np.float32)
+    A = np.empty((nb, len(f)), np.float32)
+    for i in range(nb):
+        z = iq.read(n0 + i * k * nfft, k * nfft).reshape(k, nfft)
+        X = sfft.fft(z * w, axis=1, workers=-1)
+        A[i] = sfft.fftshift((X.real ** 2 + X.imag ** 2).mean(0))[lo:hi + 1]
+    for a, b in busy or []:
+        use &= ~((f >= a - 3 * df) & (f <= b + 3 * df))
+    A /= np.median(A, 0) + 1e-20
+    A = ndimage.uniform_filter1d(A, 3, axis=1)
+    side = max(9, int(60e3 / df)) | 1
+    for i in range(nb):                                      # local level, sampled every few bins to stay fast
+        step = max(1, side // 16)
+        m = ndimage.median_filter(A[i, ::step], size=max(5, side // step) | 1, mode='nearest')
+        A[i] /= np.interp(np.arange(A.shape[1]), np.arange(0, A.shape[1], step), m)
+    hot = np.zeros(A.shape, bool)
+    score = np.zeros(A.shape, np.float32)
+    for win in sorted({max(1, int(round(0.1 / dt))), max(1, int(round(0.4 / dt)))}):
+        B = ndimage.uniform_filter1d(A, win, axis=0) - 1 if win > 1 else A - 1
+        mad = 1.4826 * np.median(np.abs(B[:, use]), axis=0) if use.any() else np.ones(1)
+        sig = np.full(A.shape[1], np.inf, np.float32)
+        sig[use] = np.maximum(mad, np.median(mad))           # a restless bin needs a stronger burst
+        B = B / sig
+        hot |= B > nsigma
+        np.maximum(score, B, out=score)
+    lab, _ = ndimage.label(ndimage.binary_closing(hot, np.ones((5, 3))) | hot, np.ones((3, 3)))
+    ev = []
+    for s in ndimage.find_objects(lab):
+        t0, t1 = s[0].start, s[0].stop
+        a, b = s[1].start, s[1].stop
+        if (t1 - t0) > 0.5 * nb or (b - a) * df > 60e3:      # not a burst, or not narrow
+            continue
+        prof = np.maximum(A[t0:t1].mean(0)[a:b] - 1, 0)
+        lev = A[t0:t1, a:b].mean(1) - 1
+        half = np.flatnonzero(lev > 0.5 * lev.max())         # the averaging window blurs the edges
+        if len(half):
+            t0, t1 = t0 + int(half[0]), t0 + int(half[-1]) + 1
+        ev.append((float((prof * f[a:b]).sum() / (prof.sum() + 1e-20)), t0 * dt, (t1 - t0) * dt, (b - a) * df,
+                   float(A[t0:t1, a:b].mean(0).max()), float(score[s].max())))
+    ev.sort()
+    groups: list[list] = []
+    for e in ev:
+        if groups and e[0] - groups[-1][-1][0] < max(1.2 * df, 1.5e3):
+            groups[-1].append(e)
+        else:
+            groups.append([e])
+    out = []
+    for g in groups:
+        g.sort(key=lambda e: e[1])
+        best = max(g, key=lambda e: e[5])
+        t = [skip_s + e[1] for e in g]
+        out.append(Detection(
+            f_hz=float(np.median([e[0] for e in g])), f_peak_hz=best[0], bw_hz=float(np.median([e[3] for e in g])),
+            snr_db=float(10 * np.log10(max(best[4] - 1, 1e-3))), duty=float(sum(e[2] for e in g) / (nb * dt)),
+            first_s=t[0], last_s=t[-1] + g[-1][2], n_bursts=len(g), found_by=f'burst_average ({best[5]:.0f} sigma)',
+            burst_times_s=[round(x, 2) for x in t], period_s=repetition_period(t)))
+        out[-1].best = (skip_s + best[1], best[2])           # not a dataclass field: used by scan only
     return out
 
 

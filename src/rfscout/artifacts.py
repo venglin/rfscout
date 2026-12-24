@@ -27,6 +27,7 @@ from __future__ import annotations
 import numpy as np
 
 GRID_HZ = 2.5e6
+LOW_LEVEL_RMS = 1.0         # ADC steps; HackRF, steady carrier: SNR -0.4 dB at 1.1, -1.5 dB at 0.94, -7 dB at 0.74
 
 
 def nearest_harmonic(f_hz: float, grid_hz) -> float:
@@ -51,7 +52,7 @@ def flag_capture(dets: list, fc: float, fs: float, rbw: float, clip_fraction: fl
     for d in dets:
         m = 2 * fc - d.f_hz
         for o in dets:
-            if o is d:
+            if o is d or (d.burst_times_s and o.duty > 0.8):      # short bursts are no image of a steady signal
                 continue
             if abs(o.f_hz - m) < (o.bw_hz + d.bw_hz) / 2 + 2 * rbw and o.snr_db > d.snr_db + 20:
                 d.flags.append(f'iq_image_of:{o.f_hz/1e6:.4f}MHz')
@@ -101,6 +102,14 @@ def find_combs(freqs: list[float], rbw: float, min_lines: int = 5) -> list[tuple
         if not any(set(np.round(m, -2)) <= set(np.round(o[1], -2)) for o in out):
             out.append((s, m))
     return out[:5]
+
+
+def level_warning(rms: float | None) -> str | None:
+    """Warning for an 8-bit recording whose noise does not reach one ADC step."""
+    if rms is None or rms >= LOW_LEVEL_RMS:
+        return None
+    return (f'low level: the samples are only {rms:.2f} ADC steps rms, weak signals are lost in quantisation - '
+            'raise the gain (HackRF: --vga, then --lna)')
 
 
 def alias_source(lo: float, hi: float, level_db: float, others, fs: float, tol: float, margin_db: float,

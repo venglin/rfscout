@@ -111,6 +111,11 @@ Each closed channel is identified automatically; look for `ev: "identify"` in `l
   | `comb:<spacing>` | one of ≥ 5 equally spaced lines | local interference (power supplies, USB, displays) |
   | `sweep_grid` (sweep analysis) | on the hackrf_sweep tuning grid | artifact unless seen in IQ |
 
+* `found_by: burst_average` marks weak, short transmissions found by averaging. `snr_db` below 0 is normal
+  there; trust the number of bursts and `period_s`. The label is `unknown` unless a protocol
+  sync confirmed it; the last line of `evidence` holds the unreliable guess. To look for sensors, use
+  `rfscout survey --range 433.05M:434.79M --seconds 180 --json`.
+* A `low level` warning means the gain is too low. Raise it and repeat before reporting an empty band.
 * Capture-level `warnings` such as `overload` mean the whole result is suspect. Lower the gain
   (`--lna 16`, no `--amp`) and repeat.
 * `symbol_rate_alternatives` in the features means harmonic ambiguity (for example 4000 vs

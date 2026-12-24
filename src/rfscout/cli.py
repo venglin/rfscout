@@ -217,7 +217,8 @@ def cmd_scan(a):
     with _open(a) as x:
         r = scan.scan(x, nfft=a.nfft, skip_s=a.skip, max_seconds=a.max_seconds, identify=not a.no_identify,
                       max_identify=a.max_identify, identify_seconds=a.identify_seconds, include_flagged=a.all,
-                      min_snr=a.min_snr, f_range=a.range, progress=None if a.json else err, keep_spectrum=bool(a.png))
+                      min_snr=a.min_snr, f_range=a.range, progress=None if a.json else err, keep_spectrum=bool(a.png),
+                      weak_bursts=not a.no_weak_bursts)
     if a.png:
         from . import plot
         plot.scan_png(r, a.png, *(a.range or (None, None)))
@@ -484,6 +485,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--no-identify', action='store_true', help='detection and artifact flags only (fast)')
     s.add_argument('--all', action='store_true', help='also identify signals flagged as likely artifacts')
     s.add_argument('--min-snr', type=float, default=0, help='drop detections below this SNR (dB)')
+    s.add_argument('--no-weak-bursts', action='store_true', help='skip the search for weak short transmissions (faster)')
     s.add_argument('--png', help='write a spectrum + waterfall PNG (needs matplotlib)')
     common(s)
     s.set_defaults(fn=cmd_scan)

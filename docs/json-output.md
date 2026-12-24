@@ -34,6 +34,8 @@ layout, with a version suffix that changes only on incompatible changes. Units:
   "duty": 1.0,                          // share of frames above floor + 10 dB
   "first_s": 0.25, "last_s": 3.99, "n_bursts": 1,
   "found_by": "mean+median+maxhold",
+  "burst_times_s": [5.3, 62.2, 119.3],  // weak-burst search only: start of each burst
+  "period_s": 57.0,                     // same: repetition period, null if not regular (needs >= 3 bursts)
   "flags": [],                          // dc_spike, band_edge, clock_harmonic:<f>, iq_image_of:<f>, comb:<spacing>, alias_of:<f> (survey)
   "bands": ["ISM/SRD 433 MHz", "70 cm amateur"],
   "channel_fs_hz": 35200.0,
