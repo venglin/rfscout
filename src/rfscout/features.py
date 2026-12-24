@@ -427,4 +427,9 @@ def analyze(z: np.ndarray, fs: float, max_seconds: float = 60.0) -> dict:
             F['ofdm_tu_us'] = round(j / fs * 1e6, 2)
             F['ofdm_cp_corr'] = round(float(R[j]), 4)
             F['ofdm_cp_ratio'] = round(float(R[j] / (np.median(loc) + 1e-12)), 1)
+            # a cyclic prefix repeats once; a pulse train (switching power supply) also matches at 2x the lag
+            w = max(3, int(0.008 * j))
+            two = R[max(0, 2 * j - w):2 * j + w + 1]
+            if len(two) and two.max() > 4 * np.median(R[max(0, 2 * j - 200):2 * j + 200]):
+                F['ofdm_repeat_ratio'] = round(float(two.max() / (R[j] + 1e-12)), 3)
     return F

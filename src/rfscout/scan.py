@@ -118,6 +118,8 @@ def scan(iq: IQFile, nfft: int | None = None, skip_s: float = 0.25, max_seconds:
         for i, s in todo:
             z, ofs, fabs = X[i]
             try:
+                if s['found_by'].startswith('wide_block'):       # its width is known: ignore lines beside it
+                    z = dsp.suppress_neighbours(z[:MAX_SAMPLES], ofs, 0.6 * s['bw_hz'] + abs(fabs - s['f_hz']))
                 r = identify_channel(z, ofs, identify_seconds)
             except Exception as e:                   # one odd signal must not lose the whole scan
                 warnings.append(f"{s['f_hz']/1e6:.4f} MHz: identification failed: {type(e).__name__}: {e}")

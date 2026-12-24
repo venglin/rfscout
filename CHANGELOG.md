@@ -6,6 +6,12 @@
   0.05-2 s that are too weak for single spectra (e.g. a 433 MHz sensor that sends 0.5 s once a
   minute). Such signals carry `burst_times_s` and, when regular, `period_s`. Use recordings of a
   few minutes: `survey --seconds 180`. `scan --no-weak-bursts` turns the search off.
+- **Fewer false identifications.** Pulses of switching power supplies are no longer reported as OFDM
+  (DAB): a real cyclic prefix repeats once, a pulse train again and again. DAB, DVB-T and Wi-Fi are named with
+  confidence only when the width fits. AX.25 and MPT1327 are not searched on bare carriers, whose mains hum
+  could look like HDLC flags.
+- **LTE next to the receiver's DC spike is identified again.** The spike could be analysed instead of the
+  signal, or stop the identification with "up and down must be >= 1".
 - **Low level warning** when the samples of an 8-bit recording stay below 1 ADC step rms. Measured
   on a steady carrier with a HackRF: 1.5 dB of SNR lost at 0.94 steps, 7 dB at 0.74.
 - **LTE carriers are reported as one signal.** `scan` and `survey` used to cut a carrier wider than

@@ -392,6 +392,24 @@ def lowpass(z: np.ndarray, cutoff: float, fs: float, taps: int = 129) -> np.ndar
     return signal.lfilter(signal.firwin(taps, cutoff, fs=fs), 1, z).astype(z.dtype)
 
 
+def suppress_neighbours(z: np.ndarray, fs: float, half: float) -> np.ndarray:
+    """Reduce strong lines outside +-``half`` Hz to the noise level of the outer part of the channel.
+
+    For wide signals: the receiver's DC spike or a neighbour next to the signal can be stronger in one bin
+    than the signal itself. The outer noise stays, because the noise estimate needs it.
+    """
+    n = sfft.next_fast_len(len(z))
+    Z = sfft.fft(z, n, workers=-1)
+    f = np.abs(np.fft.fftfreq(n, 1 / fs))
+    out = (f > half) & (f < 0.48 * fs)
+    if out.sum() < 100:
+        return z
+    mag = np.abs(Z[out])
+    level = float(np.median(mag))
+    Z[out] *= np.where(mag > 4 * level, level / (mag + 1e-20), 1.0).astype(np.float32)
+    return sfft.ifft(Z, workers=-1)[:len(z)].astype(np.complex64)
+
+
 def occupied(z: np.ndarray, fs: float, noise_psd: float | None = None, frac: float = 0.99,
              nperseg: int = 4096) -> dict:
     """Occupied bandwidth (``frac`` of excess power), centre (median of excess) and -10 dB width."""

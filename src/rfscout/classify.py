@@ -18,6 +18,9 @@ OFDM_TU = [  # (Tu in us, name)
     (1000.0, 'DAB / DAB+ (mode I)'), (250.0, 'DAB mode II'), (125.0, 'DAB mode III'),
 ]
 
+OFDM_MIN_BW = {'DAB': 1.5e6, 'DVB-T': 4.7e6, 'Wi-Fi': 16e6}      # occupied width of the narrowest variant
+
+
 PROTO = {
     'DMR': ('dmr', 'DMR (ETSI TS 102 361), 4FSK 4800 sym/s, 2-slot TDMA'),
     'P25': ('p25', 'APCO P25 Phase 1, C4FM 4800 sym/s'),
@@ -90,9 +93,18 @@ def classify(F: dict, P: dict | None = None, ids: list | None = None) -> dict:
             fit = f", occupied width fits a {ch:g} MHz LTE channel" if abs(occ - bw) / occ < 0.12 else ''
             return {'label': 'ofdm', 'confidence': 0.85, 'summary': f"OFDM, Tu 66.7 us -> LTE / 5G NR 15 kHz SCS{fit}",
                     'evidence': ev + [f"cyclic-prefix correlation {F['lte_cp_corr']:.3f} (x{F['lte_cp_ratio']:.0f}) at 66.7 us"]}
+        if tu and ratio > 4 and F.get('ofdm_repeat_ratio', 0) > 0.3:
+            return {'label': 'wideband', 'confidence': 0.6,
+                    'summary': f"pulses repeating every {tu:.0f} us ({1e6 / tu:.0f} Hz): probably a switching power supply or other local interference",
+                    'evidence': ev + [f"autocorrelation peaks at {tu:.1f} us and, {F['ofdm_repeat_ratio']*100:.0f}% as high, at twice that: not a cyclic prefix"]}
         if tu and ratio > 4:
             near = min(OFDM_TU, key=lambda t: abs(t[0] - tu) / t[0])
             name = near[1] if abs(near[0] - tu) / near[0] < 0.03 else 'unknown OFDM numerology'
+            need = next((w for k, w in OFDM_MIN_BW.items() if name.startswith(k)), 0)
+            if bw < 0.7 * need:
+                return {'label': 'ofdm', 'confidence': 0.4,
+                        'summary': f"OFDM-like, Tu {tu:.1f} us as in {name}, but only {bw/1e3:.0f} kHz wide: a part of such a signal or something else",
+                        'evidence': ev + [f"cyclic-prefix correlation x{ratio:.0f} at {tu:.1f} us; {name} is at least {need/1e6:g} MHz wide"]}
             return {'label': 'ofdm', 'confidence': 0.85 if name != 'unknown OFDM numerology' else 0.6,
                     'summary': f"OFDM, Tu {tu:.1f} us -> {name}", 'evidence': ev + [f"cyclic-prefix correlation x{ratio:.0f} at {tu:.1f} us"]}
         bp = F.get('burst_period_ms')

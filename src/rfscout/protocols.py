@@ -65,10 +65,16 @@ MPT_SYNC = {'MPT1327 SYNC': _bits_msb(0xC4D7, 16), 'MPT1327 SYNT': _bits_msb(0x3
 HDLC_FLAG = _bits_msb(0x7E, 8)
 
 
+AFSK_MIN_BW = 2400.0        # FM by a 1200 Hz tone has sidebands at +-1200 Hz; anything narrower is a carrier
+AX25_MIN_QUALITY = 0.5      # tone decision quality: >= 0.65 for real AFSK, 0.3-0.4 for a carrier with hum
+
+
 # ----------------------------------------------------------------------------- helpers
 
 def resample_to(d: np.ndarray, fs: float, fs_out: float) -> np.ndarray:
     fr = Fraction(fs_out / fs).limit_denominator(2000)
+    if fr.numerator == 0:                # a very low rate from a wide channel
+        fr = Fraction(1, int(round(fs / fs_out)))
     return signal.resample_poly(d, fr.numerator, fr.denominator)
 
 
@@ -318,6 +324,8 @@ def identify(z: np.ndarray, fs: float, F: dict) -> dict:
         if r2.get('syncs'):
             out.setdefault('fsk2', {'bits_examined': 0, 'syncs': {}})['syncs'].update(r2['syncs'])
     tones = F.get('audio_fsk_tones_hz')
+    if bw < AFSK_MIN_BW:
+        return out
     if tones and F.get('audio_fsk_baud_snr', 0) > 6 and F.get('bw99_hz', 0) < 30e3:
         from .features import snap_rate
         baud = snap_rate(F['audio_fsk_baud'], 0.03) or F['audio_fsk_baud']
@@ -362,6 +370,6 @@ def summarize(P: dict) -> list[dict]:
         if good:
             ids.append({'protocol': 'MPT1327', 'detail': 'FFSK 1200 Bd, 1200/1800 Hz, SYNC/SYNT codewords', 'hits': h})
     a = au.get('ax25')
-    if a and a.get('hdlc_flag_pairs', 0) >= 10 and a['hdlc_flag_pairs'] / max(a.get('bits', 1), 1) * 1e4 >= 5:
+    if a and a.get('tone_quality', 0) >= AX25_MIN_QUALITY and a.get('hdlc_flag_pairs', 0) >= 10 and a['hdlc_flag_pairs'] / max(a.get('bits', 1), 1) * 1e4 >= 5:
         ids.append({'protocol': 'AX.25', 'detail': 'AFSK 1200 Bd (Bell 202), HDLC flags', 'hits': a['hdlc_flag_pairs']})
     return ids
