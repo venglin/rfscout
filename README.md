@@ -81,10 +81,11 @@ Differences from the HackRF:
   products above 108 MHz at high gain): lower `--gain` or use a band-stop filter for that.
 * Above 20 Msps rfscout asks UHD for 16360-byte USB frames (`recv_frame_size`, `num_recv_frames` in
   `--uhd-args` override it).
-* On Windows, released UHD versions (up to 4.11) read USB one transfer at a time, which limits a
-  B210 to about 35 Msps; rfscout warns above that. A UHD built with
+* On Windows, released UHD versions (up to 4.11) read USB one transfer at a time, which with UHD's
+  packet size limits a B210 to about 35 Msps. rfscout asks for 3834 samples per packet there and
+  runs 61.44 Msps with less than 1 % lost. A UHD built with
   [this change](https://github.com/EttusResearch/uhd/pull/961) and libusb 1.0.30 uses WinUSB's RAW_IO
-  mode and ran 61.44 Msps without loss here. Point `RFSCOUT_UHD_LIB` at its `uhd.dll` and
+  mode and ran 61.44 Msps without loss. Point `RFSCOUT_UHD_LIB` at its `uhd.dll` and
   `UHD_IMAGES_DIR` at the FPGA images; the `uhd` part of `rfscout doctor` then shows `raw_io: true`.
 * Opening the device takes about 6 s (the FPGA image is loaded each time).
 

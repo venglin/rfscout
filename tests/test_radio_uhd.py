@@ -228,6 +228,13 @@ class TestPpmCorrection(unittest.TestCase):
         self.assertEqual(uhd.usb_args('', 30.72e6), 'recv_frame_size=16360,num_recv_frames=512')
         self.assertEqual(uhd.usb_args('recv_frame_size=8176', 30.72e6), 'recv_frame_size=8176,num_recv_frames=512')
 
+    def test_stream_args(self):
+        big = uhd.usb_args('', 61.44e6)
+        for raw, args, want in ((False, big, 'spp=3834'), (True, big, ''), (None, big, ''),
+                                (False, 'recv_frame_size=8176', ''), (False, '', '')):
+            with mock.patch.object(uhd, 'raw_io', return_value=raw):
+                self.assertEqual(uhd.stream_args(args), want)
+
     def test_raw_io_detection(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(uhd.sys, 'platform', 'win32'), \
                 mock.patch.dict(uhd.os.environ):

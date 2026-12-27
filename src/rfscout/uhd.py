@@ -57,9 +57,12 @@ PPS_FIND_S = 3.5                  # wait this long for two regular edges on each
 BIG_FRAME_ABOVE = 20e6
 BIG_FRAME_ARGS = {'recv_frame_size': '16360', 'num_recv_frames': '512'}
 
-# Windows without WinUSB's RAW_IO mode has one USB read in flight at a time: sc16 stops at ~35 Msps.
+# Windows without WinUSB's RAW_IO mode does about 20000 USB reads per second, one at a time, and a packet
+# that fills the 16360-byte frame costs two: sc16 stops at ~35 Msps. 3834 samples (15352 bytes) end within
+# the frame's first 15360 bytes and cost one, which is enough for 61.44 Msps.
 # A UHD that enables the mode (github.com/EttusResearch/uhd/pull/961, libusb 1.0.30) imports this name.
 NO_RAW_IO_MAX = 35e6
+ONE_READ_ARGS = 'spp=3834'
 RAW_IO_SYMBOL = b'libusb_endpoint_set_raw_io'
 
 _STREAM_START, _STREAM_STOP, _STREAM_NUM_DONE = 97, 111, 100
@@ -272,6 +275,7 @@ class Usrp:
 
     def __init__(self, args: str = '', antenna: str = DEFAULT_ANTENNA):
         self.L = load()
+        self.args = args
         self.h = ctypes.c_void_p()
         _check(self.L.uhd_usrp_make(ctypes.byref(self.h), args.encode()), f"opening the device ({args or 'first found'})")
         self.rx = ctypes.c_void_p()
@@ -366,9 +370,10 @@ class Usrp:
         return res.actual_rf_freq
 
     def setup_stream(self, otw: str = 'sc16') -> int:
+        """Set the receive stream up once; returns the samples per packet."""
         if not self.stream_ready:
             ch = (ctypes.c_size_t * 1)(0)
-            sa = _StreamArgs(b'sc16', otw.encode(), b'', ch, 1)
+            sa = _StreamArgs(b'sc16', otw.encode(), stream_args(self.args).encode(), ch, 1)
             self._u(self.L.uhd_usrp_get_rx_stream(self.h, ctypes.byref(sa), self.rx), 'get_rx_stream')
             self.stream_ready = True
         n = ctypes.c_size_t()
@@ -447,6 +452,11 @@ def usb_args(args: str, fs: float) -> str:
     return ','.join([x for x in (args,) if x] + [f'{k}={v}' for k, v in BIG_FRAME_ARGS.items() if k not in args])
 
 
+def stream_args(args: str) -> str:
+    """Stream arguments for an sc16 stream from a device opened with ``args``."""
+    return ONE_READ_ARGS if 'recv_frame_size=16360' in args and raw_io() is False else ''
+
+
 def open_rx(fc: float, fs: float, gain: float, args: str = '', antenna: str = DEFAULT_ANTENNA,
             bw: float | None = None, ppm: float = 0.0, pps_cal: float = 0.0, cal: dict | None = None) -> Usrp:
     """Open, configure and tune. ``cal`` (a dict) receives the correction actually used."""
@@ -454,9 +464,9 @@ def open_rx(fc: float, fs: float, gain: float, args: str = '', antenna: str = DE
         args = ','.join(x for x in (args, f'master_clock_rate={master_clock(fs):.0f}') if x)
     args = usb_args(args, fs)
     u = Usrp(args, antenna)
-    if fs > NO_RAW_IO_MAX and raw_io() is False:
-        print(f"warning: {fs/1e6:g} Msps will lose samples: this UHD library reads USB without RAW_IO "
-              f"(good to about {NO_RAW_IO_MAX/1e6:g} Msps on Windows; see README)", file=sys.stderr)
+    if fs > NO_RAW_IO_MAX and raw_io() is False and not stream_args(args):
+        print(f"warning: {fs/1e6:g} Msps will lose samples: with this recv_frame_size a UHD library "
+              f"without RAW_IO is good to about {NO_RAW_IO_MAX/1e6:g} Msps on Windows (see README)", file=sys.stderr)
     try:
         if pps_cal:
             r = u.measure_pps(pps_cal)
