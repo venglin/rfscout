@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **USRP at up to 61.44 Msps on Windows** with a UHD library that uses WinUSB's RAW_IO mode. `doctor`
+  reports it (`raw_io`), and rfscout warns above 35 Msps when the library lacks it. Streams above
+  20 Msps now use 512 USB buffers instead of 256.
 - **Weak short transmissions.** `scan` and `survey` now search every sample for narrow bursts of about
   0.05-2 s that are too weak for single spectra (e.g. a 433 MHz sensor that sends 0.5 s once a
   minute). Such signals carry `burst_times_s` and, when regular, `period_s`. Use recordings of a

@@ -225,8 +225,25 @@ class TestPpmCorrection(unittest.TestCase):
 
     def test_usb_args(self):
         self.assertEqual(uhd.usb_args('serial=X', 20e6), 'serial=X')
-        self.assertEqual(uhd.usb_args('', 30.72e6), 'recv_frame_size=16360,num_recv_frames=256')
-        self.assertEqual(uhd.usb_args('recv_frame_size=8176', 30.72e6), 'recv_frame_size=8176,num_recv_frames=256')
+        self.assertEqual(uhd.usb_args('', 30.72e6), 'recv_frame_size=16360,num_recv_frames=512')
+        self.assertEqual(uhd.usb_args('recv_frame_size=8176', 30.72e6), 'recv_frame_size=8176,num_recv_frames=512')
+
+    def test_raw_io_detection(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(uhd.sys, 'platform', 'win32'), \
+                mock.patch.dict(uhd.os.environ):
+            uhd.os.environ.pop('UHD_USB_RAW_IO', None)
+            new, old = os.path.join(d, 'new.dll'), os.path.join(d, 'old.dll')
+            with open(new, 'wb') as f:
+                f.write(b'\0libusb_open\0libusb_endpoint_set_raw_io\0')
+            with open(old, 'wb') as f:
+                f.write(b'\0libusb_open\0')
+            self.assertIs(uhd.raw_io(new), True)
+            self.assertIs(uhd.raw_io(old), False)
+            self.assertIsNone(uhd.raw_io(os.path.join(d, 'missing.dll')))
+            uhd.os.environ['UHD_USB_RAW_IO'] = '0'
+            self.assertIs(uhd.raw_io(new), False)
+        with mock.patch.object(uhd.sys, 'platform', 'linux'):
+            self.assertIsNone(uhd.raw_io(new))
 
     def test_tune_compensates_reference(self):
         u = object.__new__(uhd.Usrp)

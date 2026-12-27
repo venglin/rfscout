@@ -51,10 +51,16 @@ PPS_SOURCES = ('external', 'gpsdo')
 PPS_FIND_S = 3.5                  # wait this long for two regular edges on each source
 
 # 16-bit samples above this rate need the largest USB frame: with UHD's default (8176 bytes) Windows
-# lost most of a 25-30 Msps stream, with 16360 none up to 35 Msps. Only for sc16: sc8 streams at
-# 40 Msps overflow at once with frames above 8176 bytes.
+# lost most of a 25-30 Msps stream, with 16360 none up to 35 Msps. Only for sc16: sc8 would also need
+# spp=4090 in the stream arguments (UHD's 4092 overflows the B210's packet FIFO at full rate).
+# 512 frames: at 61.44 Msps with RAW_IO 256 still gave one 9 ms gap in 45 s, 512 none in 40 s.
 BIG_FRAME_ABOVE = 20e6
-BIG_FRAME_ARGS = {'recv_frame_size': '16360', 'num_recv_frames': '256'}
+BIG_FRAME_ARGS = {'recv_frame_size': '16360', 'num_recv_frames': '512'}
+
+# Windows without WinUSB's RAW_IO mode has one USB read in flight at a time: sc16 stops at ~35 Msps.
+# A UHD that enables the mode (github.com/EttusResearch/uhd/pull/961, libusb 1.0.30) imports this name.
+NO_RAW_IO_MAX = 35e6
+RAW_IO_SYMBOL = b'libusb_endpoint_set_raw_io'
 
 _STREAM_START, _STREAM_STOP, _STREAM_NUM_DONE = 97, 111, 100
 _POLICY_AUTO = 65
@@ -124,6 +130,20 @@ def load(required: bool = True):
         raise DeviceError('UHD library not found; install UHD or set RFSCOUT_UHD_LIB'
                           + (f" ({'; '.join(errors)})" if errors else ''))
     return None
+
+
+def raw_io(path: str | None = None) -> bool | None:
+    """Does the UHD library read USB with WinUSB RAW_IO? None: does not apply (not Windows) or unknown."""
+    path = path or _lib_path
+    if sys.platform != 'win32' or not path:
+        return None
+    if os.environ.get('UHD_USB_RAW_IO') == '0':
+        return False
+    try:
+        with open(path, 'rb') as f:
+            return RAW_IO_SYMBOL in f.read()
+    except OSError:
+        return None
 
 
 def _declare(L) -> None:
@@ -199,6 +219,7 @@ def info(args: str = '') -> dict:
         out['error'] = str(e)
         return out
     out['tools']['uhd'] = _lib_path
+    out['raw_io'] = raw_io()
     try:
         for d in find(args):
             out['devices'].append({'serial': d.get('serial'), 'product': d.get('product'), 'name': d.get('name'),
@@ -433,6 +454,9 @@ def open_rx(fc: float, fs: float, gain: float, args: str = '', antenna: str = DE
         args = ','.join(x for x in (args, f'master_clock_rate={master_clock(fs):.0f}') if x)
     args = usb_args(args, fs)
     u = Usrp(args, antenna)
+    if fs > NO_RAW_IO_MAX and raw_io() is False:
+        print(f"warning: {fs/1e6:g} Msps will lose samples: this UHD library reads USB without RAW_IO "
+              f"(good to about {NO_RAW_IO_MAX/1e6:g} Msps on Windows; see README)", file=sys.stderr)
     try:
         if pps_cal:
             r = u.measure_pps(pps_cal)
