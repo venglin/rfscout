@@ -79,6 +79,8 @@ Differences from the HackRF:
   (hackrf_sweep: about 200), with a much quieter floor. `--rate` changes the per-tuning sample rate.
   This does not remove intermodulation from front-end overload (fixed in RF, e.g. FM broadcast
   products above 108 MHz at high gain): lower `--gain` or use a band-stop filter for that.
+* Above 20 Msps rfscout asks UHD for 16360-byte USB frames (`recv_frame_size`, `num_recv_frames` in
+  `--uhd-args` override it).
 * Opening the device takes about 6 s (the FPGA image is loaded each time).
 
 **Frequency correction from GPS PPS.** A B2x0 with a 1 PPS signal on its PPS input (a GPS module,
@@ -90,6 +92,9 @@ rfscout capture --device uhd --pps-cal ...     # measure 10 s at start, then tun
 rfscout capture --device uhd --ppm -0.897 ...  # or apply a known value (also works for the HackRF,
                                                # except in sweep log)
 ```
+
+The PPS is looked for on UHD's time source `external`, then on `gpsdo`: FPGA images for B210 clones
+differ in where they put the on-board GPS module's PPS.
 
 The correction scales every tuning by 1/(1 + ppm*1e-6), so the LO lands on the requested
 frequency; it is recorded in the sidecar (`rfscout:ppm`, `rfscout:ppm_source`). Uncorrected, a

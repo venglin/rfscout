@@ -45,6 +45,17 @@ WIN_DEFAULT_DIRS = [r'C:\Program Files\UHD\bin', r'C:\Program Files (x86)\UHD\bi
 POSIX_DEFAULT_DIRS = ['/usr/local/lib', '/usr/lib', '/usr/lib/x86_64-linux-gnu', '/usr/lib/aarch64-linux-gnu',
                       '/opt/homebrew/lib', '/opt/local/lib']
 
+# Time sources that may carry the PPS. A B2x0 has it on 'external' (the PPS connector); some FPGA images
+# for B210 clones put the on-board GPS module's PPS on 'gpsdo' only, others merge both into either.
+PPS_SOURCES = ('external', 'gpsdo')
+PPS_FIND_S = 3.5                  # wait this long for two regular edges on each source
+
+# 16-bit samples above this rate need the largest USB frame: with UHD's default (8176 bytes) Windows
+# lost most of a 25-30 Msps stream, with 16360 none up to 35 Msps. Only for sc16: sc8 streams at
+# 40 Msps overflow at once with frames above 8176 bytes.
+BIG_FRAME_ABOVE = 20e6
+BIG_FRAME_ARGS = {'recv_frame_size': '16360', 'num_recv_frames': '256'}
+
 _STREAM_START, _STREAM_STOP, _STREAM_NUM_DONE = 97, 111, 100
 _POLICY_AUTO = 65
 _MD_ERRORS = {0x0: 'none', 0x1: 'timeout', 0x2: 'late_command', 0x4: 'broken_chain', 0x8: 'overflow',
@@ -280,27 +291,49 @@ class Usrp:
         return got.value
 
     def measure_pps(self, seconds: float = 10.0, poll: float = 0.05) -> dict:
-        """Measure the reference error against the 1 PPS input for ``seconds`` (time source is set
-        to external meanwhile and restored to internal afterwards)."""
-        L = self.L
-        self._u(L.uhd_usrp_set_time_source(self.h, b'external', 0), 'select the external PPS input')
+        """Measure the reference error against the 1 PPS input for ``seconds``. The PPS is looked for
+        on each of PPS_SOURCES; the time source is restored to internal afterwards."""
         try:
-            fs, fr = ctypes.c_int64(), ctypes.c_double()
-            edges, last = [], None
-            t_end = time.time() + 1.2 + seconds          # first edge latches the switch-over
-            while time.time() < t_end:
-                L.uhd_usrp_get_time_last_pps(self.h, 0, ctypes.byref(fs), ctypes.byref(fr))
-                v = fs.value + fr.value
-                if v != last:
-                    if last is not None:
-                        edges.append(v)
-                    last = v
-                time.sleep(poll)
+            src = self.find_pps(poll)
+            edges = self._pps_edges(1.2 + seconds, poll)
         finally:
-            L.uhd_usrp_set_time_source(self.h, b'internal', 0)
-        r = ppm_from_pps(edges[1:])                       # drop the edge that ends the switch-over
+            self.L.uhd_usrp_set_time_source(self.h, b'internal', 0)
+        r = ppm_from_pps(edges)
         r['source'] = 'pps'
+        r['time_source'] = src
         return r
+
+    def _pps_edges(self, seconds: float, poll: float, enough=None) -> list[float]:
+        """Device times (s, from an arbitrary whole second) of the PPS edges in the next ``seconds``;
+        returns early once ``enough(edges)``."""
+        fs, fr = ctypes.c_int64(), ctypes.c_double()
+        edges, last, base = [], None, 0
+        t_end = time.time() + seconds
+        while time.time() < t_end:
+            self.L.uhd_usrp_get_time_last_pps(self.h, 0, ctypes.byref(fs), ctypes.byref(fr))
+            v = (fs.value, fr.value)
+            if last is None:
+                base = v[0]                               # latched earlier: not an edge of this source
+            elif v != last:
+                # relative to base: a double holding GPS time (1.8e9 s) resolves only 240 ns
+                edges.append((v[0] - base) + v[1])
+                if enough and enough(edges):
+                    break
+            last = v
+            time.sleep(poll)
+        return edges
+
+    def find_pps(self, poll: float = 0.05) -> str:
+        """Select the first time source with regular 1 s edges and return its name."""
+        def regular(e):
+            return len(e) > 1 and abs(e[-1] - e[-2] - 1) < 1e-3
+        for src in PPS_SOURCES:
+            if self.L.uhd_usrp_set_time_source(self.h, src.encode(), 0):
+                continue                                  # this device does not have it
+            if regular(self._pps_edges(PPS_FIND_S, poll, regular)):
+                return src
+        raise DeviceError(f"no PPS edges seen on time source {' or '.join(PPS_SOURCES)} (nothing on the PPS "
+                          "input, or the GPS has no fix yet)")
 
     def tune(self, f: float) -> float:
         """Tune RX to ``f`` (RF LO plus DSP correction, so the centre is exact; the reference error
@@ -386,11 +419,19 @@ def master_clock(fs: float, max_mcr: float = 61.44e6) -> float:
     return fs * 2 ** max(k, 0)
 
 
+def usb_args(args: str, fs: float) -> str:
+    """Add the USB buffer settings an sc16 stream at ``fs`` needs, unless ``args`` sets them."""
+    if fs <= BIG_FRAME_ABOVE:
+        return args
+    return ','.join([x for x in (args,) if x] + [f'{k}={v}' for k, v in BIG_FRAME_ARGS.items() if k not in args])
+
+
 def open_rx(fc: float, fs: float, gain: float, args: str = '', antenna: str = DEFAULT_ANTENNA,
             bw: float | None = None, ppm: float = 0.0, pps_cal: float = 0.0, cal: dict | None = None) -> Usrp:
     """Open, configure and tune. ``cal`` (a dict) receives the correction actually used."""
     if 'master_clock_rate' not in args:
         args = ','.join(x for x in (args, f'master_clock_rate={master_clock(fs):.0f}') if x)
+    args = usb_args(args, fs)
     u = Usrp(args, antenna)
     try:
         if pps_cal:

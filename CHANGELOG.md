@@ -34,6 +34,10 @@
   against a 1 PPS input (GPS module). Live commands take `--ppm X` (known value; HackRF too, except
   `sweep log`) or `--pps-cal [SECONDS]` (UHD: measure first, then correct). The radio is tuned to
   f/(1+ppm), and the correction is stored in sidecars, results and sweep params.
+- **PPS on either time source.** The PPS is looked for on `external` and then on `gpsdo`, where some
+  FPGA images for B210 clones put the on-board GPS module. The result names it (`time_source`).
+- UHD streams above 20 Msps ask for 16360-byte USB frames; with UHD's default size a Windows host
+  lost most of a 30.72 Msps stream.
 - **USRP B200/B210 support (UHD)**, including clones. `--device uhd` (or `RFSCOUT_DEVICE=uhd`) on
   `capture`, `survey`, `verify`, `watch` and `sweep log`. The UHD C library is loaded with
   ctypes, so no Python UHD bindings are needed. One `--gain` setting, plus `--antenna` and

@@ -190,6 +190,44 @@ class TestPpmCorrection(unittest.TestCase):
         with self.assertRaises(uhd.DeviceError):
             uhd.ppm_from_pps([])
 
+    def _pps_device(self, live, base=1_800_000_000):
+        """Fake Usrp with a -0.9 ppm clock and PPS edges only on the time source ``live``."""
+        t = [0.0]
+        src = ['internal']
+
+        def set_source(h, name, mb):
+            src[0] = name.decode()
+            return 0
+
+        def last_pps(h, mb, fs, fr):
+            n = int(t[0]) if src[0] == live else 0
+            dev = n * (1 - 0.9e-6) + 0.25
+            fs._obj.value, fr._obj.value = base + int(dev), dev - int(dev)
+            return 0
+        u = object.__new__(uhd.Usrp)
+        u.L = mock.Mock(uhd_usrp_set_time_source=set_source, uhd_usrp_get_time_last_pps=last_pps)
+        u.h = None
+        clock = mock.Mock(time=lambda: t[0], sleep=lambda s: t.__setitem__(0, t[0] + s))
+        return u, src, mock.patch.object(uhd, 'time', clock)
+
+    def test_pps_source_fallback(self):
+        for live in ('external', 'gpsdo'):
+            u, src, patched = self._pps_device(live)
+            with patched:
+                r = u.measure_pps(10)
+            self.assertEqual((r['source'], r['time_source']), ('pps', live))
+            self.assertAlmostEqual(r['ppm'], -0.9, delta=0.001)       # exact in spite of GPS-epoch time
+            self.assertEqual(src[0], 'internal')
+        u, src, patched = self._pps_device('none')
+        with patched, self.assertRaisesRegex(uhd.DeviceError, 'external or gpsdo'):
+            u.measure_pps(10)
+        self.assertEqual(src[0], 'internal')
+
+    def test_usb_args(self):
+        self.assertEqual(uhd.usb_args('serial=X', 20e6), 'serial=X')
+        self.assertEqual(uhd.usb_args('', 30.72e6), 'recv_frame_size=16360,num_recv_frames=256')
+        self.assertEqual(uhd.usb_args('recv_frame_size=8176', 30.72e6), 'recv_frame_size=8176,num_recv_frames=256')
+
     def test_tune_compensates_reference(self):
         u = object.__new__(uhd.Usrp)
         seen = {}
